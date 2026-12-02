@@ -107,6 +107,37 @@ void historyContracts()
     std::printf("T9_HISTORY_PASS switch-cases=%u actual-models=2 profiles=30 retained-owner=1 closure=1\n",cases);
 }
 
+void failedScratchWrites()
+{
+    for (unsigned mode : { unsigned(DlssNrMode_Encode), unsigned(DlssNrMode_Downsample) })
+    {
+        auto& cfg = *Config::Instance(); cfg = {};
+        cfg.DlssNrWorkingScale.value = .5f;
+        ID3D12Device device; ID3D12GraphicsCommandList cmd;
+        ID3D12Resource color(8, 8), depth(8, 8), motion(8, 8);
+        color.device = depth.device = motion.device = &device;
+        DlssNrFrameInfo frame;
+        frame.IndependentCommands = true;
+        DlssNr_Dx12::State state;
+        const auto run = [&] { state.Run(&cmd, &color, &depth, &motion, &color, frame, nullptr); };
+        run(); // Prepare the feature before its first eligible evaluation.
+        ++frame.SubmissionEpoch;
+        state.shader.rejectMode = mode;
+        FilterFixture::operations.clear();
+        run();
+        Require(!state.outputStatus.evaluated && !state.outputStatus.composed && state.nr.reset,
+                "NR_SCRATCH: incomplete first write reached evaluate");
+        for (const auto& op : FilterFixture::operations)
+            Require(op.kind != 1, "NR_SCRATCH: model used unwritten texture");
+        ++frame.SubmissionEpoch;
+        state.shader.rejectMode = UINT32_MAX;
+        run();
+        Require(state.outputStatus.evaluated && state.outputStatus.composed, "NR_SCRATCH: recovery failed");
+        closeModels(state,cmd);
+    }
+    std::puts("NR_SCRATCH_PASS failed encode/downsample skipped; next frame recovered");
+}
+
 void recipes(const char* path)
 {
     std::ofstream file(path,std::ios::binary);
@@ -129,6 +160,7 @@ void recipes(const char* path)
 #endif
         auto& cfg = *Config::Instance(); cfg = {};
         cfg.DlssNrInputFilter.value = static_cast<DlssNr::InputFilter>(code);
+        cfg.DlssNrSignalEncoding.value = DlssNr::SignalEncoding::Legacy;
         cfg.DlssNrWorkingScale.value = scale; cfg.DlssNrTransfer.value = transfer;
         cfg.DlssNrReversibleMode.value = curve;
         cfg.DlssNrApplyModel.value = noedit != 1;
@@ -149,10 +181,19 @@ void recipes(const char* path)
         Require(state.outputStatus.evaluated && state.outputStatus.composed && state.outputStatus.copyBack &&
                 !state.outputStatus.Applied(),"T9_STATUS: evaluated-not-submitted");
         const auto expected = eligible ? code : 0u;
+        // The accepted pre-signal encoder had no override capability, including on HDR.
+        // The current native encoder supports overrides on HDR even when Legacy was requested.
+#ifdef NR_BASELINE
+        const bool signalSupported = false;
+#else
+        const bool signalSupported = hdr != 0;
+#endif
+        Require(state.outputStatus.signalEncoding == 0 &&
+                state.outputStatus.signalEncodingOverrideSupported == signalSupported,
+                "T9_STATUS: legacy-selection-vs-capability");
 #ifndef NR_BASELINE
         Require(state.outputStatus.inputFilter == expected &&
-                state.outputStatus.inputFilterOverrideSupported == eligible &&
-                state.outputStatus.signalEncoding == 0 && !state.outputStatus.signalEncodingOverrideSupported,
+                state.outputStatus.inputFilterOverrideSupported == eligible,
                 "T9_STATUS: actual-filter-publication");
         DlssNr::StatusSnapshot snapshot; snapshot.output = state.outputStatus;
         DlssNr::PublishStatus(&state,DlssNr::Backend::Dx12,snapshot);
@@ -168,6 +209,7 @@ void recipes(const char* path)
         const FilterFixture::Operation *model = nullptr, *resolve = nullptr;
         for (const auto& op : FilterFixture::operations)
         {
+            if (op.kind == 0) Require(op.constants.SignalEncoding == 0, "T9_STATUS: legacy-shader-constants");
             if (op.kind == 1) model = &op;
             if (op.kind == 0 && op.constants.Mode == DlssNrMode_Resolve) resolve = &op;
         }
@@ -196,8 +238,10 @@ int main(int argc,char** argv)
 try
 {
     Require(argc == 2,"T9_ARGUMENT: recipes-path");
+    if (std::string(argv[1]) == "--scratch-writes") { failedScratchWrites(); return 0; }
 #ifndef NR_BASELINE
     historyContracts();
+    failedScratchWrites();
 #endif
     recipes(argv[1]);
     return 0;

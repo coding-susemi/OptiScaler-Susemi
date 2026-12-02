@@ -155,6 +155,17 @@ foreach ($name in @('CREDITS.md', 'NR-COMPATIBILITY.md', 'NR-MOTION-METADATA.md'
                     'RTX40-MFG.md', 'NR-INITIALIZATION-DIAGNOSTICS.md', 'NR-DIRECT-RUNTIME.md')) {
     $files["docs/$name"] = Join-Path $root "docs/$name"
 }
+$testOnly = $Version -like '*-TEST-NOT-RELEASE'
+if ($testOnly) {
+    # An offline test artifact, not an installer or a redistributable runtime bundle.
+    $files = @{
+        'OptiScaler.dll' = $files['OptiScaler.dll']
+        'OptiScaler.ini' = $files['OptiScaler.ini']
+        'LICENSE' = $files['LICENSE']
+        'docs/CREDITS.md' = $files['docs/CREDITS.md']
+        'TEST-NOT-RELEASE.txt' = Join-Path $root 'docs/TEST-NOT-RELEASE.txt'
+    }
+}
 foreach ($entry in $files.GetEnumerator()) {
     if (-not (Test-Path -LiteralPath $entry.Value -PathType Leaf)) {
         throw "Required release file is missing: $($entry.Value)"
@@ -167,6 +178,14 @@ foreach ($key in @('FinishedPicture', 'DeferredDLSS', 'UnlockPasses', 'AdaMfgUnl
     if ($ini -match "(?mi)^$key=true\s*$") { throw "Experimental option $key is enabled in the default INI." }
 }
 if ($ini -notmatch '(?mi)^TargetProcessName=auto\s*$') { throw 'The INI contains a game-specific process filter.' }
+if ($testOnly) {
+    foreach ($key in @('HoldDedup','WeakStabilization')) {
+        $entries = [regex]::Matches($ini, "(?mi)^$key=([^\r\n]*)")
+        if ($entries.Count -ne 1 -or $entries[0].Groups[1].Value.Trim() -ine 'false') {
+            throw "Test candidate requires a single $key=false entry."
+        }
+    }
+}
 
 New-Item -ItemType Directory -Path $stage | Out-Null
 foreach ($entry in $files.GetEnumerator()) {
@@ -180,7 +199,9 @@ if (-not $EnableRtx40Mfg) {
     $ini = $ini -replace '(?ms)^; Frame timing fix for the extra frames.*?^AdaFlipMeteringPatch=[^\r\n]*\r?\n', ''
     [IO.File]::WriteAllText((Join-Path $stage 'OptiScaler.ini'), $ini, [Text.UTF8Encoding]::new($false))
 }
-[IO.File]::WriteAllText((Join-Path $stage '!! EXTRACT ALL FILES TO GAME FOLDER !!'), '')
+if (-not $testOnly) {
+    [IO.File]::WriteAllText((Join-Path $stage '!! EXTRACT ALL FILES TO GAME FOLDER !!'), '')
+}
 
 $checksums = Get-ChildItem -LiteralPath $stage -File -Recurse | Sort-Object FullName | ForEach-Object {
     $relative = $_.FullName.Substring($stage.TrimEnd('\', '/').Length).TrimStart('\', '/').Replace('\', '/')

@@ -426,6 +426,10 @@ void RenderInspect(Config* config)
         ImGui::TextWrapped("Compare, debug view and skin-mask inspection suspend the separate edit-upscale path.");
     Checkbox("Hold frame", config->DlssNrHoldFrame);
     HelpMarker("Freeze a frame for NR tuning. Later game effects may update; temporal behaviour is not representative.");
+    Checkbox("Preserve held frame history", config->DlssNrHoldDedup);
+    HelpMarker("With Hold frame, preserve NR/SR history on confirmed replays in native DX12 DLSS SR. A game reset recaptures. Low FPS alone never freezes a frame.");
+    Checkbox("Weak edit stabilization", config->DlssNrWeakStabilization);
+    HelpMarker("Deferred SR only: blend 15% motion-reprojected NR edit history. RR keeps its own residual blend instead.");
 
     static const char* compareNames[] = { "Off", "Side by side", "Wipe" };
     int compare = (int) config->DlssNrCompare.value_or_default();

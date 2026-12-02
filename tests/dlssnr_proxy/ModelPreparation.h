@@ -36,6 +36,7 @@ struct DlssNr_Dx12
         DlssNr::OutputStatus outputStatus;
         bool modelRunning = false;
         std::vector<std::unique_ptr<ID3D12Resource>> scratch;
+#include "ScratchAllocationAdapter.inl"
         void ReleaseSurfacesIfFormatChanged(unsigned) {}
         void ParkNrResource(ID3D12Resource*& resource) { resource = nullptr; }
         ID3D12Resource* CreateScratch(ID3D12Device*, unsigned, unsigned, unsigned)

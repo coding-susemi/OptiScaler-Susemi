@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "DlssNr_Dx12_State.h"
+#include <dlssnr/DlssNr_HoldPolicy.h>
 
 auto DlssNr_Dx12::State::DeferredSrContext::Say(const std::string& text) -> void
 {
@@ -54,7 +55,7 @@ auto DlssNr_Dx12::State::DeferredSrContext::Allocate(Generation& g) -> bool
     g.exposure = owner.CreateScratch(g.device, DXGI_FORMAT_R32_FLOAT, 1, 1);
     if (!g.edited || !g.residualInput || !g.residualOutput || !g.clean || !g.composed || !g.exposure)
         return false;
-    if (g.rayReconstruction)
+    if (g.rayReconstruction || g.weakStabilization)
     {
         // Signed scene-linear history, before the nonlinear private-upscaler carrier encoding.
         for (auto& history : g.accumulatedEdit)
@@ -62,7 +63,7 @@ auto DlssNr_Dx12::State::DeferredSrContext::Allocate(Generation& g) -> bool
             history = owner.CreateScratch(g.device, DXGI_FORMAT_R32G32B32A32_FLOAT, g.w, g.h);
             if (!history) return false;
         }
-        LOG_INFO("DLSS-NR: motion-reprojected RR residual accumulation enabled at {}x{} before private upscaling",
+        LOG_INFO("DLSS-NR: motion-reprojected residual accumulation enabled at {}x{} before private upscaling",
                  g.w, g.h);
     }
     g.codec = std::make_unique<DlssNr_Dx12>("Deferred NR contribution", g.device);
@@ -186,7 +187,9 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
         ? DlssNr::PrivateUpscalerDx12::ReadRrInputs(source, active->width, active->height)
         : DlssNr::PrivateRrInputsDx12 {};
     const bool privateRr = rrInputs.valid;
+    const bool weakStabilization = !rayReconstruction && cfg.DlssNrWeakStabilization.value_or_default();
     if (current && (current->rayReconstruction != rayReconstruction ||
+                    current->weakStabilization != weakStabilization ||
                     current->privateRr != privateRr ||
                     (privateRr && (current->frame.rr.roughnessMode != rrInputs.roughnessMode ||
                                    current->frame.rr.hardwareDepth != rrInputs.hardwareDepth)) ||
@@ -221,6 +224,7 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
         current->flags = flags;
         current->backend = backend;
         current->rayReconstruction = rayReconstruction;
+        current->weakStabilization = weakStabilization;
         current->privateRr = privateRr;
         if (backend == DlssNr::PrivateUpscaler::DLSS)
             LOG_INFO("DLSS-NR private residual upscaler: {} ({})", privateRr ? "DLSS RR" : "DLSS SR",
@@ -317,6 +321,24 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
         return;
     }
 
+    // g.composed is private to this feature/device/queue/extent generation. Use
+    // it only after its actual producer completed, not just after recording.
+    // The main game SR still runs, and After must pair its successful call.
+    if (!g.finishedPicture && !g.rayReconstruction && owner.inputHold.verifiedReplay && !g.reset &&
+        !UInt(source, NVSDK_NGX_Parameter_Reset) && g.heldGeneration == owner.inputHold.generation &&
+        g.composedComplete && g.composedComplete())
+    {
+        owner.outputCommands = nullptr;
+        owner.outputStatus.ResetOutcome();
+        owner.outputStatus.requested = owner.outputStatus.effective =
+            DlssNr::ResolvePlacement(cfg.DlssNrRunBeforeSr.value_or_default(), cfg.DlssNrDeferredDlss.value_or_default(),
+                                     cfg.DlssNrResidualAcrossRr.value_or_default(), false);
+        owner.outputStatus.state = DlssNr::OutputState::WaitingForModel;
+        pending = { cmd, source, output, 1, true };
+        return;
+    }
+    g.composedComplete = {}; // this call may overwrite the surface, even on failure
+
     const auto inputStates = DlssNr::ResolveInputStates_Dx12(interop);
     const auto arrival = inputStates.color;
     owner.Barrier(cmd, color, arrival, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -400,7 +422,7 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         owner.Barrier(cmd, color, arrival, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         bool accumulated = true;
-        if (g.rayReconstruction)
+        if (g.rayReconstruction || g.weakStabilization)
         {
             if (!g.accumulationReadable)
             {
@@ -424,9 +446,11 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
             accum.Mode = DlssNrResidualMode_Accumulate;
             accum.Width = g.w; accum.Height = g.h;
             const float configuredBlend = cfg.DlssNrResidualAcrossRrBlend.value_or_default();
-            accum.ResidualBlend = std::isfinite(configuredBlend) ? std::clamp(configuredBlend, .01f, 1.0f) : .08f;
-            accum.ResidualConfidenceSensitivity = cfg.DlssNrResidualConfidenceSensitivity.value_or_default();
             accum.ResidualHistoryValid = g.accumulationValid && !frame.Reset;
+            accum.ResidualBlend = DlssNr::ResidualCurrentWeight(g.weakStabilization,
+                                                                accum.ResidualHistoryValid != 0, configuredBlend);
+            accum.ResidualConfidenceSensitivity = g.weakStabilization ? 0.0f :
+                cfg.DlssNrResidualConfidenceSensitivity.value_or_default();
             accum.GuideWidth = motionRegion.width; accum.GuideHeight = motionRegion.height;
             // v0.7.7 convention: convert the game's pixel displacement to input-frame UV displacement.
             accum.MvScaleX = frame.MvScaleX / float(g.w);
@@ -570,6 +594,29 @@ auto DlssNr_Dx12::State::DeferredSrContext::After(ID3D12GraphicsCommandList* cmd
         return;
     }
     ScopedNrStateEnvelope envelope(cmd);
+    if (pair.reuseComposed)
+    {
+        if (!owner.inputHold.verifiedReplay || !owner.inputHold.active || !cfg.DlssNrHoldDedup.value_or_default() ||
+            !cfg.DlssNrHoldFrame.value_or_default() || !cfg.DlssNrApplyModel.value_or_default() ||
+            g.heldGeneration != owner.inputHold.generation || UInt(source, NVSDK_NGX_Parameter_Reset))
+        {
+            g.reset = true;
+            return;
+        }
+        const auto arrival = (D3D12_RESOURCE_STATES) cfg.OutputResourceBarrier.value_or(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        owner.Barrier(cmd, g.composed, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        owner.Barrier(cmd, pair.output, arrival, D3D12_RESOURCE_STATE_COPY_DEST);
+        DlssNr::CopyActiveColor(cmd, pair.output, g.composed, { g.outW, g.outH });
+        owner.Barrier(cmd, pair.output, D3D12_RESOURCE_STATE_COPY_DEST, arrival);
+        owner.Barrier(cmd, g.composed, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        owner.outputStatus.composed = owner.outputStatus.copyBack = true;
+        owner.outputStatus.state = DlssNr::OutputState::WaitingForModel;
+        owner.outputStatus.reason = DlssNr::OutputReason::None;
+        ID3D12CommandList* real = nullptr;
+        owner.outputCommands = Util::CheckForRealObject(__FUNCTION__, cmd, (IUnknown**) &real) ? real : cmd;
+        Say("holding completed NR/SR output for the verified frozen input");
+        return;
+    }
     if (!g.upscaler->Evaluate(cmd, g.frame))
     {
         g.failed = true;
@@ -634,6 +681,11 @@ auto DlssNr_Dx12::State::DeferredSrContext::After(ID3D12GraphicsCommandList* cmd
         owner.outputStatus.reason = DlssNr::OutputReason::None;
         ID3D12CommandList* real = nullptr;
         owner.outputCommands = Util::CheckForRealObject(__FUNCTION__, cmd, (IUnknown**) &real) ? real : cmd;
+        if (!g.rayReconstruction && cfg.DlssNrHoldDedup.value_or_default() && owner.inputHold.active)
+        {
+            g.heldGeneration = owner.inputHold.generation;
+            g.composedComplete = lifetime.CompletionProbe(cmd);
+        }
         Say("running: " + std::to_string(g.w) + "x" + std::to_string(g.h) +
             " contribution -> private " + g.upscaler->Name() + " -> " +
             std::to_string(g.outW) + "x" + std::to_string(g.outH) +

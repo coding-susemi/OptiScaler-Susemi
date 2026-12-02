@@ -31,7 +31,9 @@
 #include "../OptiScaler/dlssnr/DlssNr_Placement.h"
 #include "../OptiScaler/dlssnr/DlssNr_XeFGHandoff.h"
 #include "../OptiScaler/dlssnr/DlssNr_FinishedReady.h"
+#include "../OptiScaler/dlssnr/DlssNr_FinishedLag.h"
 #include "../OptiScaler/shaders/dlssnr/DlssNr_Common.h"
+#include "../OptiScaler/shaders/dlssnr/DlssNr_FinishedPicture.h"
 #include "../OptiScaler/shaders/dlssnr/DlssNr_LateSlot.h"
 #include "../OptiScaler/shaders/dlssnr/DlssNr_SeamClock.h"
 #include "../OptiScaler/shaders/dlssnr/DlssNr_NativeProbe.h"
@@ -159,6 +161,7 @@ class DlssNr_Dx12
         DlssNr_Dx12& shader;
         std::recursive_mutex mutex;
         DlssNr::OutputStatus outputStatus;
+        DlssNr::ModelFacts modelFacts;
         ID3D12CommandList* outputCommands = nullptr;
         uint32_t featureFlags = 0;
         struct Nr { uint64_t successfulDispatches = 0; bool reset = true, heldActive = false;

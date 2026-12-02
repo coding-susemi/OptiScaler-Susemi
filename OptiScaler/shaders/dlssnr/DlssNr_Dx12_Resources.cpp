@@ -9,6 +9,39 @@ auto DlssNr_Dx12::State::ParkNrResource(ID3D12Resource*& resource) -> void
     lifetime.Retire([retired] { retired->Release(); });
 }
 
+void DlssNr_Dx12::State::RetireScratchSlab()
+{
+    nr.output = nr.passScratch = nr.passClamp = nr.colorCopy = nr.hdrCopy =
+        nr.activeColor = nr.colorSmall = nr.outputNative = nullptr;
+    nr.passScratchFailed = false;
+    DlssNr::Scratch::Retire(scratchSlab, lifetime);
+}
+
+bool DlssNr_Dx12::State::EnsureScratchSlab(ID3D12Device* device, DXGI_FORMAT format, DlssNr::ColorExtent native,
+                                           DlssNr::ColorExtent work, bool crop, bool multi, bool super)
+{
+    using namespace DlssNr::Scratch;
+    const Shape wanted { format, native.width, native.height, work.width, work.height, crop, multi, super };
+    if (scratchSlab && scratchSlab->shape == wanted) return true;
+    RetireScratchSlab();
+    auto next = std::make_shared<Slab>();
+    if (!next->Build(device, wanted)) return false;
+    const auto& t = next->textures;
+    nr.output = t[Output].Get();
+    nr.passScratch = t[PassScratch].Get();
+    nr.passClamp = t[PassClamp].Get();
+    nr.colorCopy = t[ColorCopy].Get();
+    nr.hdrCopy = t[HdrCopy].Get();
+    nr.activeColor = t[ActiveColor].Get();
+    nr.colorSmall = t[ColorSmall].Get();
+    nr.outputNative = t[OutputNative].Get();
+    nr.passScratchFailed = multi && !nr.passScratch;
+    if (nr.passScratchFailed)
+        LOG_ERROR("DLSS-NR: could not allocate the multipass textures; extra passes are disabled");
+    scratchSlab = std::move(next);
+    return true;
+}
+
 auto DlssNr_Dx12::State::ReleaseSurfacesIfFormatChanged(DXGI_FORMAT needed) -> void
 {
     if (nr.output == nullptr || nr.output->GetDesc().Format == needed)
@@ -22,11 +55,7 @@ auto DlssNr_Dx12::State::ReleaseSurfacesIfFormatChanged(DXGI_FORMAT needed) -> v
     std::fill(std::begin(nr.passCreateFailed), std::end(nr.passCreateFailed), false);
     modelRunning = false;
 
-    for (ID3D12Resource** r : { &nr.output, &nr.passScratch, &nr.passClamp, &nr.colorCopy, &nr.hdrCopy, &nr.colorSmall,
-                                &nr.outputNative, &nr.activeColor })
-        ParkNrResource(*r);
-
-    nr.passScratchFailed = false;
+    RetireScratchSlab();
 
     nr.reset = true;
 }
@@ -36,17 +65,7 @@ auto DlssNr_Dx12::State::CreateScratch(ID3D12Device* device, DXGI_FORMAT format,
     D3D12_HEAP_PROPERTIES heap {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-    D3D12_RESOURCE_DESC desc {};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width = width;
-    desc.Height = height;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.Format = format;
-    desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    // The model writes its result, so the destination has to be a UAV.
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const auto desc = DlssNr::Scratch::Texture(format, width, height);
 
     ID3D12Resource* res = nullptr;
     device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -189,14 +208,9 @@ auto DlssNr_Dx12::State::ReleaseResources() -> void
     std::fill(std::begin(nr.passCreateFailed), std::end(nr.passCreateFailed), false);
     modelRunning = false;
 
-    for (auto** resource : { &nr.output, &nr.passScratch, &nr.passClamp, &nr.colorCopy, &nr.hdrCopy,
-                             &nr.activeColor, &nr.colorSmall })
-        ParkNrResource(*resource);
-    nr.passScratchFailed = false;
+    RetireScratchSlab();
 
     ReleaseSupersamplers();
-
-    ParkNrResource(nr.outputNative);
 
     ParkNrResource(nr.exposureMeter);
     ParkNrResource(nr.exposure);

@@ -436,6 +436,8 @@ bool Config::Reload(std::filesystem::path iniPath)
             DlssNrReversibleMode.set_from_config(readUInt("DlssNr", "ReversibleMode"));
             DlssNrApplyModel.set_from_config(readBool("DlssNr", "ApplyModel"));
             DlssNrHoldFrame.set_from_config(readBool("DlssNr", "HoldFrame"));
+            DlssNrHoldDedup.set_from_config(readBool("DlssNr", "HoldDedup"));
+            DlssNrWeakStabilization.set_from_config(readBool("DlssNr", "WeakStabilization"));
             UseGenericAppIdWithDlss.set_from_config(readBool("DLSS", "UseGenericAppIdWithDlss"));
 
             RenderPresetOverride.set_from_config(readBool("DLSS", "RenderPresetOverride"));
@@ -1388,6 +1390,8 @@ bool Config::SaveIni(std::filesystem::path destination)
     ini.SetValue("DlssNr", "ReversibleMode", GetIntValue(Instance()->DlssNrReversibleMode.value_for_config()).c_str());
     ini.SetValue("DlssNr", "ApplyModel", GetBoolValue(Instance()->DlssNrApplyModel.value_for_config()).c_str());
     ini.SetValue("DlssNr", "HoldFrame", GetBoolValue(Instance()->DlssNrHoldFrame.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "HoldDedup", GetBoolValue(Instance()->DlssNrHoldDedup.value_for_config()).c_str());
+    ini.SetValue("DlssNr", "WeakStabilization", GetBoolValue(Instance()->DlssNrWeakStabilization.value_for_config()).c_str());
         ini.SetValue("DLSS", "RenderPresetOverride",
                      GetBoolValue(Instance()->RenderPresetOverride.value_for_config()).c_str());
         ini.SetValue("DLSS", "RenderPresetForAll",

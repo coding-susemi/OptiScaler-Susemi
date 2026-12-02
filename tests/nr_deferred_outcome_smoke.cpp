@@ -49,13 +49,19 @@ int main(int argc, char** argv) try
     Expect(argc == 2, "R1_CASE_REQUIRED");
     const std::string test = argv[1];
     Expect(test == "private-failure" || test == "composition-failure" || test == "success" ||
-           test == "future-carrier" || test == "after-refusal", "R1_UNKNOWN_CASE");
+           test == "future-carrier" || test == "after-refusal" || test == "hold-replay", "R1_UNKNOWN_CASE");
     {
     Fixture f(false);
     auto& owner = *f.owner._state;
     auto& cfg = *Config::Instance();
     cfg.DlssNrFinishedPicture.stored = test == "future-carrier";
     cfg.DlssNrDeferredDlss.stored = true;
+    if (test == "hold-replay")
+    {
+        cfg.DlssNrHoldFrame.stored = cfg.DlssNrHoldDedup.stored = true;
+        owner.inputHold.active = true;
+        owner.inputHold.generation = 11;
+    }
     owner.lastFinishedMode = cfg.DlssNrFinishedPicture.stored ? 2 : 0;
     owner.allowCaptureTrigger = true;
     injectDeferredPrivate = test == "private-failure";
@@ -135,7 +141,7 @@ int main(int argc, char** argv) try
            "R1_OWNERSHIP_PRESERVED");
     Expect(owner.nr.models[0].evaluations == 1 && owner.nr.successfulDispatches == 1 &&
            privateEvaluations == (test == "after-refusal" ? 0u : 1u), "R1_EVALUATION_COUNTS_PRESERVED");
-    if (test == "success")
+    if (test == "success" || test == "hold-replay")
         Expect(o.Applied() && o.composed && o.copyBack && o.executed && o.submitted &&
                pixel == 0xFF0000FF, "R1_FINAL_DEFERRED_OUTPUT_APPLIED");
     else
@@ -153,6 +159,32 @@ int main(int argc, char** argv) try
             Expect(o.state == DlssNr::OutputState::Failed && o.reason == DlssNr::OutputReason::Composition,
                    "R1_COMPOSITION_FAILURE_NAMED");
         if (test == "future-carrier") Expect(savedCarriers == 1, "R1_CARRIER_SAVED_WITHOUT_APPLICATION");
+    }
+    if (test == "hold-replay")
+    {
+        owner.inputHold.verifiedReplay = true;
+        for (unsigned epoch = 43; epoch <= 45; ++epoch)
+        {
+            const bool duplicate = epoch == 43;
+            if (epoch == 44) ++owner.inputHold.generation; // different frozen capture
+            params.Set(NVSDK_NGX_Parameter_Reset, unsigned(epoch == 45)); // genuine cut
+            Check(slot.allocator->Reset()); Check(slot.commands->Reset(slot.allocator.Get(), nullptr));
+            // Simulate a different destination frame written by main SR. The
+            // duplicate must actually copy the cached pixel, not just return success.
+            Expect(f.owner.DispatchPass(slot.commands.Get(), black, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        application.Get(), nullptr), "HOLD_CLEAR_OUTPUT");
+            const auto modelsBefore = owner.nr.models[0].evaluations, privateBefore = privateEvaluations;
+            owner.EvaluateInternal(slot.commands.Get(), &params, true, f.queue.Get(), false, epoch, interop);
+            Expect(deferred.pending.reuseComposed == duplicate, "HOLD_CAPTURE_GENERATION_OR_RESET");
+            owner.EvaluateInternal(slot.commands.Get(), &params, false, f.queue.Get(), false, epoch, interop);
+            Check(slot.commands->Close()); f.queue->ExecuteCommandLists(1, lists);
+            owner.FinishedPictureSubmitted(batch, &f.owner, f.queue.Get(), 1, lists);
+            f.Drain();
+            Expect(f.Pixel(application.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS) == 0xFF0000FF &&
+                   privateEvaluations == privateBefore + !duplicate &&
+                   owner.nr.models[0].evaluations == modelsBefore + !duplicate, "HOLD_ACTUAL_PIXEL_AND_DISPATCH_COUNTS");
+        }
+        std::puts("HOLD_WARP: duplicate copied previous red pixel without NR/private SR; new capture and reset evaluated");
     }
     f.Drain();
     std::printf("R1_CASE_PASS=%s\n", test.c_str());

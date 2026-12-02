@@ -310,6 +310,8 @@ class Config
 
     // Freeze NR input for tuning. See dlssnr/design/frame-hold.md.
     CustomOptional<bool> DlssNrHoldFrame { false };
+    CustomOptional<bool> DlssNrHoldDedup { false };
+    CustomOptional<bool> DlssNrWeakStabilization { false };
 
     // Maximum pixel brightening/darkening ratio.
     CustomOptional<float> DlssNrMaxRatio { 2.0f };

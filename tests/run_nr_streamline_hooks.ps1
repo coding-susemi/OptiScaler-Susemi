@@ -129,6 +129,7 @@ foreach ($tag in @('green','seed-select','seed-guide','seed-promise','seed-close
         compileExit=$compileExit; command="$out/wrapper.exe "+($runArguments -join ' '); runExit=$runExit; root=$out }
 }
 $sources = @($dx12,$queue,$late,$compose,'OptiScaler/shaders/dlssnr/DlssNr_Dx12_State.h',
+    'OptiScaler/shaders/dlssnr/DlssNr_FinishedPicture.h','OptiScaler/dlssnr/DlssNr_FinishedLag.h',
     'OptiScaler/shaders/dlssnr/DlssNr_Dx12_Evaluate.cpp','OptiScaler/dlssnr/DlssNr_Pipeline_Dx12.cpp',
     'OptiScaler/resource_tracking/ResTrack_dx12.cpp','OptiScaler/dlssnr/DlssNr_StreamlinePicture.cpp',
     'OptiScaler/dlssnr/DlssNr_StreamlinePicture.h','OptiScaler/dlssnr/DlssNr_FinishedConsumer.h',

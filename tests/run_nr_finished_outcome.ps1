@@ -29,7 +29,8 @@ try {
         'OptiScaler/shaders/dlssnr/DlssNr_Dx12_Run.cpp',
         'OptiScaler/shaders/dlssnr/DlssNr_Dx12_Evaluate.cpp',
         'OptiScaler/shaders/dlssnr/DlssNr_Dx12_FinishedQueue.cpp',
-        'OptiScaler/shaders/dlssnr/DlssNr_Dx12_State.h','OptiScaler/dlssnr/DlssNr_Status.cpp',
+        'OptiScaler/shaders/dlssnr/DlssNr_Dx12_State.h','OptiScaler/shaders/dlssnr/DlssNr_FinishedPicture.h',
+        'OptiScaler/dlssnr/DlssNr_FinishedLag.h','OptiScaler/dlssnr/DlssNr_Status.cpp',
         'OptiScaler/dlssnr/DlssNr_Status.h','OptiScaler/dlssnr/DlssNr_StreamlinePicture.cpp',
         'OptiScaler/dlssnr/DlssNr_StreamlinePicture.h','OptiScaler/shaders/dlssnr/precompile/dlssnr_finished_color_Shader.h',
         'tests/nr_finished_outcome_smoke.cpp','tests/run_nr_finished_outcome.ps1','tests/run_nr_addon_options.ps1')
@@ -48,6 +49,8 @@ try {
         (Extract 'OptiScaler/shaders/dlssnr/DlssNr_Dx12_FinishedQueue.cpp' 'auto DlssNr_Dx12::State::FinishedPictureSubmitted'),
         (Extract 'OptiScaler/shaders/dlssnr/DlssNr_Dx12_FinishedQueue.cpp' 'auto DlssNr_Dx12::State::FinishedPictureResetCommandList')
     ) -join "`n"
+    # Seed anchors use LF regardless of the checkout's line-ending policy.
+    $production = $production.Replace("`r`n", "`n")
     $production = ReplaceOnce $production 'FAILED(cmd->Close())' 'FAILED(ComposeClose(cmd))'
     $production = ReplaceOnce $production 'FAILED(queue->Signal(slot.fence.Get(), slot.ready))' `
         'FAILED(ComposeSignal(queue, slot.fence.Get(), slot.ready))'

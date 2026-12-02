@@ -25,7 +25,6 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
         outputStatus.optionContext.nativeDx12, frame.ColourIsLinearHdr);
     nr.effectiveSignalEncoding = input.SignalEncoding;
     const bool cropColor = frame.BeforeUpscale && (width != desc.Width || height != desc.Height);
-    const bool reduced = workWidth != width || workHeight != height;
     ReleaseSurfacesIfFormatChanged(desc.Format);
 
     const bool resolutionChanged =
@@ -51,80 +50,22 @@ bool DlssNr_Dx12::State::PrepareRunModels(ID3D12GraphicsCommandList* cmdList, ID
         // Resolution and seam changes invalidate the scratch state. Tuning does not, and throwing
         // resources away for it would mean a reallocation every time a slider moves.
         if (resolutionChanged || placementChanged)
-        {
-            ParkNrResource(nr.output);
-            ParkNrResource(nr.passScratch);
-            ParkNrResource(nr.passClamp);
-            ParkNrResource(nr.colorCopy);
-            ParkNrResource(nr.hdrCopy);
-            ParkNrResource(nr.colorSmall);
-            ParkNrResource(nr.outputNative);
-            ParkNrResource(nr.activeColor);
-            nr.passScratchFailed = false;
-        }
+            RetireScratchSlab();
     }
 
-    if (nr.output == nullptr)
-    {
-        nr.output = CreateScratch(device, desc.Format, workWidth, workHeight);
-        nr.colorCopy = CreateScratch(device, desc.Format, width, height);
-        nr.hdrCopy = CreateScratch(device, desc.Format, width, height);
-        nr.workWidth = workWidth;
-        nr.workHeight = workHeight;
-        nr.width = width;
-        nr.height = height;
-        nr.beforeUpscale = frame.BeforeUpscale;
-        nr.finishedPicture = frame.FinishedPicture;
-        nr.rayReconstruction = frame.RayReconstruction;
-        nr.reset = true;
-    }
-
-    if (cropColor && nr.activeColor == nullptr)
-        nr.activeColor = CreateScratch(device, desc.Format, width, height);
-    if (cropColor && nr.activeColor == nullptr)
-    {
-        nr.failed = true;
-        nr.reason = "the pre-SR active colour staging texture could not be allocated";
-        LOG_ERROR("DLSS-NR unavailable: {}", nr.reason);
-        return false;
-    }
-
-    if (requestedPasses == 1)
-    {
-        // Reclaim the extra raster and clear its failure latch. Raising the count later gets one fresh
-        // allocation attempt; holding a failing allocation at two must not retry it every frame.
-        ParkNrResource(nr.passScratch);
-        ParkNrResource(nr.passClamp);
-        nr.passScratchFailed = false;
-    }
-    else if (nr.passScratch == nullptr && !nr.passScratchFailed)
-    {
-        nr.passScratch = CreateScratch(device, desc.Format, workWidth, workHeight);
-        nr.passClamp = CreateScratch(device, desc.Format, workWidth, workHeight);
-        nr.passScratchFailed = nr.passScratch == nullptr || nr.passClamp == nullptr;
-        if (nr.passScratchFailed)
-        {
-            ParkNrResource(nr.passScratch);
-            ParkNrResource(nr.passClamp);
-        }
-
-        if (nr.passScratchFailed)
-            LOG_ERROR("DLSS-NR: could not allocate the multipass textures; extra passes are disabled");
-    }
-
-    if (reduced && nr.colorSmall == nullptr)
-        nr.colorSmall = CreateScratch(device, desc.Format, workWidth, workHeight);
-
-    // The down-leg target is native (the answer is brought back to frame size before the resolve).
-    if (workScale > 1.0f && nr.outputNative == nullptr)
-        nr.outputNative = CreateScratch(device, desc.Format, width, height);
-
-    if (!nr.output || !nr.colorCopy || !nr.hdrCopy)
+    if (!EnsureScratchSlab(device, desc.Format, native, work, cropColor, requestedPasses > 1, workScale > 1.0f))
     {
         nr.failed = true;
         nr.reason = "the Neural Rendering staging textures could not be allocated";
         return false;
     }
+    nr.workWidth = workWidth;
+    nr.workHeight = workHeight;
+    nr.width = width;
+    nr.height = height;
+    nr.beforeUpscale = frame.BeforeUpscale;
+    nr.finishedPicture = frame.FinishedPicture;
+    nr.rayReconstruction = frame.RayReconstruction;
 
     // Prepare at most one missing layer per submission. Repeated CPU calls in the same epoch
     // cannot evaluate creation work or create another layer before the first one is submitted.

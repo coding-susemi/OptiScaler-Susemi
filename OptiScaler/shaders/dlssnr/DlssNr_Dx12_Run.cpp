@@ -256,6 +256,14 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
     EncodeInput(encoded);
     targetState = encoded.targetState;
     auto* modelInput = encoded.modelInput;
+    if (!modelInput)
+    {
+        nr.reset = true;
+        ReportSkipOnce("the codec did not produce a complete model input");
+        FinishColor(false);
+        EndGpuTiming(cmdList);
+        return;
+    }
 
     ID3D12Resource* depthIn = ReadableGuide(device, cmdList, depth, &nr.depthClone);
     ID3D12Resource* motionIn = ReadableGuide(device, cmdList, motion, &nr.motionClone);
@@ -279,7 +287,17 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
     {
         nr.reset = true;
         ReportSkipOnce("the game's depth or motion vectors could not be made readable this frame");
+        // The encode and possibly one guide copy already ran. Restore their resting states
+        // even when the other guide's allocation fails; no failed clone is a barrier target.
+        for (auto* r : { nr.colorCopy, nr.hdrCopy, reduced ? nr.colorSmall : nullptr })
+            if (r) Barrier(cmdList, r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (depthIn && depthIn == nr.depthClone)
+            Barrier(cmdList, depthIn, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (motionIn && motionIn == nr.motionClone)
+            Barrier(cmdList, motionIn, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         FinishColor(false);
+        EndGpuTiming(cmdList);
         return;
     }
 
@@ -430,6 +448,7 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
         }
     }
 
+    bool hdrReadable = true; // Encode wrote the pair and transitioned it to NPSR.
     if (result == NVSDK_NGX_Result_Success && finalAnswer != nullptr)
     {
         // Resolve takes the difference between what the model returned and what it was shown, and adds
@@ -486,6 +505,7 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
         {
             Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            hdrReadable = false;
         }
 
         const bool resolved = DlssNrComposeReconstruction(reconstruction, Enlarge, [&]()
@@ -513,14 +533,7 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
             cmdList->CopyResource(target, nr.hdrCopy);
             TransitionTarget(priorTargetState);
             Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
-        else if (!targetSupportsUav)
-        {
-            // The resolve target was made writable even while private DLSS was
-            // warming up. Restore it before the common end-of-frame transition.
-            Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
         if (superDownOk)
@@ -549,8 +562,9 @@ auto DlssNr_Dx12::State::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Resource*
     if (nr.passScratch != nullptr)
         MakeModelWritable(nr.passScratch);
 
-    Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (hdrReadable)
+        Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     if (nr.passClamp != nullptr)
         MakeModelWritable(nr.passClamp);

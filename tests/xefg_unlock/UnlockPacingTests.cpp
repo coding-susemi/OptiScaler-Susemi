@@ -13,7 +13,13 @@
 //     and does not install pacing; pacing OFF refuses; pacing ON rewrites the
 //     present thunk on an image carrying the expected bytes and a corrupt thunk
 //     refuses. Every expected byte below is a literal transcribed from the header
-//     contract, never re-derived from it at runtime.
+//     contract, never re-derived from it at runtime. v11.6 adds the defensive
+//     rejects: a bad e_lfanew, a non-executable .text, a patch jump target
+//     outside .text, non-int3 padding, a mismatched E9 target, a thunk outside
+//     .text, and a corrupt scheduler thunk refusing the whole hook set with no
+//     byte written. The 5 s window aggregator is driven with a fake clock and
+//     asserts that the first frame is a baseline, never a gap, and that every
+//     counter resets together.
 //   - Sections C/D read the ACTUAL production sources given on the command line
 //     and assert the wiring INSIDE the real function bodies: XeFGProxy::HookXeFG
 //     must call XeFGUnlock::Apply before resolving any export, XeFGUnlock::Apply
@@ -185,7 +191,8 @@ struct TestImage
 
     bool valid() const { return base != nullptr; }
 
-    static TestImage Create(uint32_t stamp, uint32_t imageSize, bool withPatchBytes, bool withThunkBytes)
+    static TestImage Create(uint32_t stamp, uint32_t imageSize, bool withPatchBytes, bool withThunkBytes,
+                           uint32_t textSize = kTextSize, DWORD textCharacteristics = 0x60000020, LONG eLfanew = 0x40)
     {
         TestImage image;
         image.base = static_cast<uint8_t*>(
@@ -196,21 +203,23 @@ struct TestImage
 
         auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(image.base);
         dos->e_magic = IMAGE_DOS_SIGNATURE;
-        dos->e_lfanew = 0x40;
+        dos->e_lfanew = eLfanew;
 
-        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(image.base + 0x40);
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(image.base + eLfanew);
         nt->Signature = IMAGE_NT_SIGNATURE;
         nt->FileHeader.NumberOfSections = 1;
         nt->FileHeader.TimeDateStamp = stamp;
         nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER);
         nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR_MAGIC;
         nt->OptionalHeader.SizeOfImage = imageSize;
+        nt->OptionalHeader.SizeOfHeaders = 0x400;
 
         auto* section = IMAGE_FIRST_SECTION(nt);
         memset(section->Name, 0, IMAGE_SIZEOF_SHORT_NAME);
         memcpy(section->Name, ".text", 5);
         section->VirtualAddress = kTextVa;
-        section->Misc.VirtualSize = kTextSize;
+        section->Misc.VirtualSize = textSize;
+        section->Characteristics = textCharacteristics;
 
         if (withPatchBytes)
         {
@@ -254,6 +263,16 @@ void ResetState()
     XeFGPacing::g_enabled = false;
     XeFGPacing::g_native = nullptr;
     XeFGUnlockTestLog::Clear();
+}
+
+std::vector<uint8_t> Snapshot(const TestImage& image)
+{
+    return std::vector<uint8_t>(image.base, image.base + kAllocSize);
+}
+
+bool Unchanged(const TestImage& image, const std::vector<uint8_t>& before)
+{
+    return memcmp(image.base, before.data(), kAllocSize) == 0;
 }
 
 void SetUnlockConfig(bool enabled, int maxInterp)
@@ -340,17 +359,20 @@ int main(int argc, char** argv)
         Pin(image.valid(), "PIN_ENV", "synthetic image allocation failed (F2)");
         if (image.valid())
         {
-            image.base[kPatches[2].rva] = 0xFF; // corrupt U3 so U1+U2 apply, then abort
+            image.base[kPatches[2].rva] = 0xFF; // corrupt U3 so the table fails mid-way
+            const std::vector<uint8_t> before = Snapshot(image);
             const bool applied = XeFGUnlock::Apply(reinterpret_cast<HMODULE>(image.base));
-            // U1/U2 must be rolled back to their original bytes; U3 keeps its
-            // corrupt byte (never written); U4/U5 never touched.
-            bool restored = memcmp(image.base + kPatches[0].rva, kPatches[0].oldBytes, kPatches[0].size) == 0 &&
+            // Refusal must be byte-identical to the image as it was handed in:
+            // U1/U2 (already valid) must not be left patched, U3 keeps its
+            // corrupt byte (never written), U4/U5 are untouched.
+            const bool restored = Unchanged(image, before) &&
+                memcmp(image.base + kPatches[0].rva, kPatches[0].oldBytes, kPatches[0].size) == 0 &&
                 memcmp(image.base + kPatches[1].rva, kPatches[1].oldBytes, kPatches[1].size) == 0 &&
                 image.base[kPatches[2].rva] == 0xFF &&
                 memcmp(image.base + kPatches[3].rva, kPatches[3].oldBytes, kPatches[3].size) == 0 &&
                 memcmp(image.base + kPatches[4].rva, kPatches[4].oldBytes, kPatches[4].size) == 0;
             Pin(!applied && restored, "PIN_UNLOCK_ROLLBACK",
-                "partial failure must refuse with every earlier patch rolled back");
+                "partial failure must refuse with every patch byte restored");
             image.Destroy();
         }
     }
@@ -423,6 +445,76 @@ int main(int argc, char** argv)
         }
     }
 
+    {
+        // F5b: a malformed DOS header offset is refused before the NT headers
+        // are read. The buffer is still allocated; only the offset is wrong.
+        ResetState();
+        SetUnlockConfig(true, 5);
+        TestImage image = TestImage::Create(kKnownStamp, kKnownImageSize, true, false, kTextSize, 0x60000020, 0x3F0000);
+        Pin(image.valid(), "PIN_ENV", "synthetic image allocation failed (F5b)");
+        if (image.valid())
+        {
+            const std::vector<uint8_t> before = Snapshot(image);
+            const bool applied = XeFGUnlock::Apply(reinterpret_cast<HMODULE>(image.base));
+            Pin(!applied && Unchanged(image, before), "PIN_UNLOCK_BADHEADER",
+                "out-of-range e_lfanew must refuse before any write");
+            image.Destroy();
+        }
+    }
+
+    {
+        // F5c: .text without execute permission is not a patch target.
+        ResetState();
+        SetUnlockConfig(true, 5);
+        TestImage image = TestImage::Create(kKnownStamp, kKnownImageSize, true, false, kTextSize, IMAGE_SCN_MEM_READ);
+        Pin(image.valid(), "PIN_ENV", "synthetic image allocation failed (F5c)");
+        if (image.valid())
+        {
+            const std::vector<uint8_t> before = Snapshot(image);
+            const bool applied = XeFGUnlock::Apply(reinterpret_cast<HMODULE>(image.base));
+            Pin(!applied && Unchanged(image, before), "PIN_UNLOCK_NOEXEC",
+                "non-executable .text must refuse before any write");
+            image.Destroy();
+        }
+    }
+
+    {
+        // F5d: U1's E9 target (0x20DB21) is outside a .text that still covers
+        // the patch itself (ends at 0x20DB00). The jump target, not just the
+        // patched range, must be inside the executable section.
+        ResetState();
+        SetUnlockConfig(true, 5);
+        TestImage image = TestImage::Create(kKnownStamp, kKnownImageSize, true, false, 0x20CB00);
+        Pin(image.valid(), "PIN_ENV", "synthetic image allocation failed (F5d)");
+        if (image.valid())
+        {
+            const std::vector<uint8_t> before = Snapshot(image);
+            const bool applied = XeFGUnlock::Apply(reinterpret_cast<HMODULE>(image.base));
+            Pin(!applied && Unchanged(image, before), "PIN_UNLOCK_JUMPTARGET",
+                "patch jump target outside .text must refuse before any write");
+            image.Destroy();
+        }
+    }
+
+    {
+        // F5e: a 32-bit optional header must not be walked with 64-bit
+        // layouts, so it is refused before any patch byte is read as an RVA.
+        ResetState();
+        SetUnlockConfig(true, 5);
+        TestImage image = TestImage::Create(kKnownStamp, kKnownImageSize, true, false);
+        Pin(image.valid(), "PIN_ENV", "synthetic image allocation failed (F5e)");
+        if (image.valid())
+        {
+            auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(image.base + 0x40);
+            nt->OptionalHeader.Magic = 0x10B; // IMAGE_NT_OPTIONAL_HDR32_MAGIC
+            const std::vector<uint8_t> before = Snapshot(image);
+            const bool applied = XeFGUnlock::Apply(reinterpret_cast<HMODULE>(image.base));
+            Pin(!applied && Unchanged(image, before), "PIN_UNLOCK_PE32",
+                "a 32-bit optional header must refuse before any write");
+            image.Destroy();
+        }
+    }
+
     // --- Section B: real XeFGPacing::Install ------------------------------------
     {
         // F6: pacing OFF refuses.
@@ -473,6 +565,141 @@ int main(int argc, char** argv)
         }
     }
 
+    {
+        // F9: a corrupt scheduler thunk fails the whole set before the present
+        // thunk is written - the transaction has no partially hooked image.
+        ResetState();
+        Config::Instance()->FGXeFGExtraPacing.v = true;
+        TestImage image = TestImage::Create(kKnownStamp, kKnownImageSize, false, true);
+        Pin(image.valid(), "PIN_ENV", "synthetic image allocation failed (F9)");
+        if (image.valid())
+        {
+            image.base[XeFGPacing::SchedThunkRva + 8] = 0x00;
+            const std::vector<uint8_t> before = Snapshot(image);
+            const bool installed = XeFGPacing::Install(image.base);
+            Pin(!installed && !XeFGPacing::g_enabled && Unchanged(image, before), "PIN_PACING_TRANSACTION",
+                "a bad scheduler thunk must refuse the set with no thunk written");
+            image.Destroy();
+        }
+    }
+
+    {
+        // F10: non-int3 padding in the expected slot is refused by the shape
+        // check itself, before the live bytes are even compared.
+        ResetState();
+        TestImage image = TestImage::Create(kKnownStamp, kKnownImageSize, false, true);
+        Pin(image.valid(), "PIN_ENV", "synthetic image allocation failed (F10)");
+        if (image.valid())
+        {
+            uint8_t expected[XeFGPacing::PresentThunkSize];
+            memcpy(expected, XeFGPacing::PresentThunkExpected, sizeof(expected));
+            expected[10] = 0x90;
+            void* native = nullptr;
+            const bool hooked = XeFGPacing::HookThunk(image.base, XeFGPacing::PresentThunkRva,
+                                                      XeFGPacing::NativePresentRva, expected, nullptr, &native);
+            Pin(!hooked && native == nullptr &&
+                    memcmp(image.base + XeFGPacing::PresentThunkRva, XeFGPacing::PresentThunkExpected,
+                           XeFGPacing::PresentThunkSize) == 0,
+                "PIN_PACING_PADDING", "non-int3 padding must refuse without writing the slot");
+            image.Destroy();
+        }
+    }
+
+    {
+        // F11: a thunk whose E9 displacement does not reach its declared
+        // target is refused even though the live bytes look plausible.
+        ResetState();
+        TestImage image = TestImage::Create(kKnownStamp, kKnownImageSize, false, true);
+        Pin(image.valid(), "PIN_ENV", "synthetic image allocation failed (F11)");
+        if (image.valid())
+        {
+            uint8_t expected[XeFGPacing::PresentThunkSize];
+            memcpy(expected, XeFGPacing::PresentThunkExpected, sizeof(expected));
+            expected[1] ^= 0x01;
+            void* native = nullptr;
+            const bool hooked = XeFGPacing::HookThunk(image.base, XeFGPacing::PresentThunkRva,
+                                                      XeFGPacing::NativePresentRva, expected, nullptr, &native);
+            Pin(!hooked && native == nullptr &&
+                    memcmp(image.base + XeFGPacing::PresentThunkRva, XeFGPacing::PresentThunkExpected,
+                           XeFGPacing::PresentThunkSize) == 0,
+                "PIN_PACING_TARGET", "a mismatched jump target must refuse without writing the slot");
+            image.Destroy();
+        }
+    }
+
+    {
+        // F12: a present thunk outside .text is refused by the range check.
+        ResetState();
+        Config::Instance()->FGXeFGExtraPacing.v = true;
+        TestImage image = TestImage::Create(kKnownStamp, kKnownImageSize, false, true, 0x1000);
+        Pin(image.valid(), "PIN_ENV", "synthetic image allocation failed (F12)");
+        if (image.valid())
+        {
+            const std::vector<uint8_t> before = Snapshot(image);
+            const bool installed = XeFGPacing::Install(image.base);
+            Pin(!installed && !XeFGPacing::g_enabled && Unchanged(image, before), "PIN_PACING_RANGE",
+                "a thunk outside .text must refuse with no bytes written");
+            image.Destroy();
+        }
+    }
+
+    // --- Section B2: 5-second window aggregation (fake clock) --------------------
+    {
+        using XeFGPacingStats::Aggregator;
+
+        Aggregator stats;
+        stats.SetFrequency(1000); // 1 tick == 1 ms; 5 s == 5000 ticks
+        stats.Reset(1000);
+
+        Pin(stats.Current().frames == 0 && stats.Current().gaps == 0 && !stats.Due(5999), "PIN_STATS_INIT",
+            "a fresh window must start empty and not be due early");
+
+        // The first frame anchors the baseline: it is counted as a frame but
+        // creates no gap, so a window cannot report a fake gap from tick 0.
+        const bool firstGap = stats.RecordGap(1000);
+        Pin(!firstGap && stats.Current().frames == 1 && stats.Current().gaps == 0 && stats.Current().gapMinQpc == 0,
+            "PIN_STATS_BASELINE", "the first frame must only anchor the gap baseline");
+
+        Pin(stats.RecordGap(1020) && stats.Current().frames == 2 && stats.Current().gaps == 1 &&
+                stats.Current().gapMinQpc == 20 && stats.Current().gapMaxQpc == 20,
+            "PIN_STATS_FIRSTGAP", "the second frame must produce the first measured gap");
+
+        stats.RecordGap(1080);
+        Pin(stats.Current().frames == 3 && stats.Current().gaps == 2 && stats.Current().gapSumQpc == 80 &&
+                stats.Current().AvgGapQpc() == 40 && stats.Current().gapMinQpc == 20 &&
+                stats.Current().gapMaxQpc == 60,
+            "PIN_STATS_GAPS", "gap avg/min/max must aggregate the measured intervals");
+
+        stats.NoteSchedulerCall(300, false);
+        stats.NoteSchedulerCall(100, true);
+        Pin(stats.Current().schedulerCalls == 2 && stats.Current().schedulerRefused == 1 &&
+                stats.Current().schedulerInsideQpc == 400 && stats.Current().AvgInsideQpc() == 200,
+            "PIN_STATS_SCHED", "scheduler calls, refusals and inside time must share the gap window");
+
+        stats.NoteDeadline(true, false);
+        stats.NoteDeadline(false, true);
+        Pin(stats.Current().deadlineCalls == 2 && stats.Current().rebased == 1 && stats.Current().clamped == 1,
+            "PIN_STATS_DEADLINE", "rebased and clamped must be window counters");
+
+        Pin(!stats.Due(5999) && stats.Due(6000), "PIN_STATS_DUE", "the window must roll over at exactly 5 s");
+
+        stats.Reset(6000);
+        const auto& fresh = stats.Current();
+        Pin(!stats.HasBaseline() && fresh.frames == 0 && fresh.gaps == 0 && fresh.schedulerCalls == 0 &&
+                fresh.schedulerInsideQpc == 0 && fresh.deadlineCalls == 0 && fresh.rebased == 0 &&
+                fresh.clamped == 0,
+            "PIN_STATS_WINDOW_RESET",
+            "one reset must clear frames, gaps, scheduler and deadline counters together");
+
+        const bool rebasedFirst = stats.RecordGap(6000);
+        const bool backwards = stats.RecordGap(5900);
+        const bool afterBackwards = stats.RecordGap(5950);
+        Pin(!rebasedFirst && !backwards && afterBackwards && stats.Current().frames == 3 &&
+                stats.Current().gaps == 1 && stats.Current().gapMinQpc == 50,
+            "PIN_STATS_CLOCK",
+            "a backwards timestamp must re-baseline instead of reporting a negative gap");
+    }
+
     // --- Section C: production call-site bindings --------------------------------
     {
         // HookXeFG must patch before resolving: inside the actual HookXeFG
@@ -518,8 +745,9 @@ int main(int argc, char** argv)
         "PIN_MENU_UI", "menu must offer Unlock MFG and Extra Pacing checkboxes");
 
     if (g_failures == 0)
-        std::printf("XEFG unlock/pacing pins held: OFF, rollback, bad-stamp, min-1, pacing OFF/ON, "
-                    "thunk-refusal, Apply/Install/Dispatch bindings, defaults.\n");
+        std::printf("XEFG unlock/pacing pins held: OFF, rollback, bad-stamp/header/noexec/jumptarget, min-1, "
+                    "pacing OFF/ON/transaction/padding/target/range, window aggregation, "
+                    "Apply/Install/Dispatch bindings, defaults.\n");
 
     return g_failures == 0 ? 0 : 1;
 }

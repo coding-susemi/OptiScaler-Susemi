@@ -1,5 +1,7 @@
 #pragma once
 #include <map>
+#include <functional>
+#include "../OptiScaler/dlssnr/DlssNr_HoldPolicy.h"
 #include <variant>
 #include <nvsdk_ngx_params.h>
 #include "../OptiScaler/shaders/dlssnr/DlssNr_Upscaler_Dx12.h"

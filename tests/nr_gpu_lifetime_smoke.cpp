@@ -11,6 +11,7 @@
 #include <vector>
 #include <Util.h>
 #include "../OptiScaler/dlssnr/DlssNr_GpuLifetime.h"
+#include "../OptiScaler/shaders/dlssnr/DlssNr_ScratchSlab.h"
 using Microsoft::WRL::ComPtr;
 static void check(HRESULT hr) { if (FAILED(hr)) throw std::runtime_error("D3D12 call failed"); }
 static void expect(bool yes, const char* why) { if (!yes) throw std::runtime_error(why); }
@@ -46,6 +47,29 @@ try
         expect(result == WAIT_OBJECT_0, "GPU did not drain");
     };
     auto wait = [&] { waitOn(queue.Get()); };
+    {
+        using namespace DlssNr::Scratch;
+        DlssNr::GpuLifetime life;
+        auto old = std::make_shared<Slab>();
+        expect(old->Build(device.Get(), { DXGI_FORMAT_R8G8B8A8_UNORM, 8, 8, 8, 8, false, false, false }),
+               "scratch generation allocation failed");
+        expect(old->heap.Get() != nullptr, "scratch placement unavailable on WARP");
+        std::weak_ptr<Slab> observed = old;
+        life.Record(commands.Get());
+        Retire(old, life);
+        expect(!old && !observed.expired(), "unsubmitted scratch generation not retained");
+        check(queue->Wait(gate.Get(), 1));
+        queue->ExecuteCommandLists(1, lists);
+        life.Submitted(queue.Get(), 1, lists);
+        life.ResetRecording(commands.Get());
+        expect(!observed.expired() && observed.lock()->textures[Output] && observed.lock()->heap,
+               "pending GPU use lost its texture or backing heap");
+        check(gate->Signal(1));
+        wait();
+        life.Collect();
+        expect(observed.expired(), "completed scratch generation leaked");
+        check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+    }
     // Readiness must survive collection, but never accept discarded or unsubmitted work.
     {
         DlssNr::GpuLifetime life;

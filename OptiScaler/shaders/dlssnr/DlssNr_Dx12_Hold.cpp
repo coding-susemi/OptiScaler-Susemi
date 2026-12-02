@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "DlssNr_Dx12_State.h"
+#include <dlssnr/DlssNr_HoldPolicy.h>
 
 auto DlssNr_Dx12::State::SameHoldShape(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) -> bool
 {
@@ -13,18 +14,27 @@ auto DlssNr_Dx12::State::ReleaseInputHold() -> void
     for (auto& texture : inputHold.textures)
         ParkNrResource(texture.frozen);
     inputHold.active = false;
+    inputHold.captureComplete = {};
+    inputHold.priorEvalSucceeded = inputHold.verifiedReplay = false;
     inputHold.captureCommands = nullptr;
 }
 
 auto DlssNr_Dx12::State::BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
-                        const D3D12_RESOURCE_STATES* states) -> void
+                        const D3D12_RESOURCE_STATES* states, bool ordinaryDlss) -> void
 {
+    inputHold.verifiedReplay = false;
     if (!cmd || !params)
         return;
     const auto& cfg = *Config::Instance();
+    const bool dedup = cfg.DlssNrHoldDedup.value_or_default();
+    const bool basicSr = dedup && cfg.DlssNrEnabled.value_or_default() && cfg.DlssNrHoldFrame.value_or_default() &&
+        ordinaryDlss && !NrHoldParameters_Dx12::HasUnfrozenGuides(
+            [&](const char* key) { return GetUpscalerResource_Dx12(params, key); });
     const unsigned route = (cfg.DlssNrRunBeforeSr.value_or_default() ? 1u : 0u) |
                            (cfg.DlssNrDeferredDlss.value_or_default() ? 2u : 0u) |
-                           (cfg.DlssNrFinishedPicture.value_or_default() ? 4u : 0u);
+                           (cfg.DlssNrFinishedPicture.value_or_default() ? 4u : 0u) |
+                           (dedup ? 8u : 0u) | (basicSr ? 16u : 0u) |
+                           (dedup && cfg.DlssNrResidualAcrossRr.value_or_default() ? 32u : 0u);
     const bool requested = cfg.DlssNrEnabled.value_or_default() && cfg.DlssNrHoldFrame.value_or_default() &&
                            (route & 3u) != 0;
     if (!requested)
@@ -32,18 +42,33 @@ auto DlssNr_Dx12::State::BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NG
         if (inputHold.active)
         {
             ReleaseInputHold();
-            inputHold.parameters.Apply(params, false); // reset SR once when returning to live input
+            inputHold.parameters.Apply(params, false, !(dedup && NrHoldParameters_Dx12::GameReset(params)));
             nr.reset = true;
         }
         return;
     }
     lifetime.Record(cmd);
+    const bool gameReset = dedup && NrHoldParameters_Dx12::GameReset(params);
+    // Cuts, changes to active subrects (even on a recycled allocation), and
+    // missing inputs cannot inherit an old snapshot or its pending output.
+    const auto abandon = [&] {
+        if (dedup)
+        {
+            ReleaseInputHold();
+            nr.heldActive = false;
+            nr.reset = true;
+        }
+    };
     ID3D12Resource* live[4] {};
     auto* output = GetResource(params, NVSDK_NGX_Parameter_Output, "DLSSD.Output");
     if (!output)
+    {
+        abandon();
         return;
+    }
     bool capture = !inputHold.active || inputHold.route != route ||
-                   !SameHoldShape(inputHold.outputDesc, output->GetDesc());
+                   !SameHoldShape(inputHold.outputDesc, output->GetDesc()) ||
+                   (dedup && (gameReset || !inputHold.parameters.SameRegions(params) || !inputHold.priorEvalSucceeded));
     for (size_t i = 0; i < inputHold.textures.size(); ++i)
     {
         const auto& saved = inputHold.textures[i];
@@ -52,7 +77,10 @@ auto DlssNr_Dx12::State::BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NG
                    (live[i] && !SameHoldShape(saved.desc, live[i]->GetDesc()));
     }
     if (!live[0] || !live[1] || !live[2])
+    {
+        abandon();
         return;
+    }
     if (capture)
     {
         ReleaseInputHold();
@@ -84,8 +112,20 @@ auto DlssNr_Dx12::State::BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NG
         ID3D12GraphicsCommandList* real = nullptr;
         if (Util::CheckForRealObject(__FUNCTION__, cmd, (IUnknown**) &real))
             inputHold.captureCommands = real;
+        if (dedup)
+            inputHold.captureComplete = lifetime.CompletionProbe(cmd);
         nr.heldActive = false;
         ParkNrResource(nr.heldColor);
+    }
+    // Optional unfrozen masks can vary even when the four tuning inputs do not.
+    // Never classify those frames (or RR auxiliary guides) as duplicates.
+    const bool ordered = basicSr && inputHold.captureComplete && inputHold.captureComplete();
+    if (!capture && basicSr && !ordered)
+    {
+        // Do not read possibly unsubmitted/unordered GPU copies. A later call
+        // can capture again; the live call retains its own reset and metadata.
+        abandon();
+        return;
     }
     for (size_t i = 0; i < inputHold.textures.size(); ++i)
     {
@@ -105,7 +145,9 @@ auto DlssNr_Dx12::State::BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NG
         Barrier(cmd, live[i], copyState, states[i]);
     }
     inputHold.active = true;
-    inputHold.parameters.Apply(params);
+    inputHold.verifiedReplay = DlssNr::VerifiedHoldReplay(dedup, basicSr, capture, inputHold.priorEvalSucceeded,
+                                                         ordered, gameReset);
+    inputHold.parameters.Apply(params, true, !inputHold.verifiedReplay && !gameReset);
 }
 
 auto DlssNr_Dx12::State::CheckCaptureTrigger() -> void

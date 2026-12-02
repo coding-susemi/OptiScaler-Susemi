@@ -410,17 +410,18 @@ bool DlssNr_Dx12::Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource* colou
 }
 
 void DlssNr_Dx12::BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
-                                const D3D12_RESOURCE_STATES* inputStates)
+                                const D3D12_RESOURCE_STATES* inputStates, bool ordinaryDlss)
 {
     std::lock_guard ownersLock(nrOwnersMutex);
     std::lock_guard lock(_state->mutex);
-    _state->BeginInputHold(cmd, params, inputStates);
+    _state->BeginInputHold(cmd, params, inputStates, ordinaryDlss);
 }
 
-void DlssNr_Dx12::EndInputHold(NVSDK_NGX_Parameter* params)
+void DlssNr_Dx12::EndInputHold(NVSDK_NGX_Parameter* params, bool evaluated)
 {
     std::lock_guard lock(_state->mutex);
     _state->inputHold.parameters.Restore(params);
+    _state->inputHold.priorEvalSucceeded = evaluated && _state->inputHold.active;
 }
 
 bool DlssNr_Dx12::ProcessSeam(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params, bool beforeUpscale,

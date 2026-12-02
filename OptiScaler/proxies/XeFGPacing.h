@@ -59,6 +59,8 @@
 #include "SysUtils.h"
 #include "Logger.h"
 #include "Config.h"
+#include "PeGuard.h"
+#include "XeFGPacingStats.h"
 
 namespace XeFGPacing
 {
@@ -286,14 +288,11 @@ inline RingSnapshotFn g_ringSnapshot = nullptr;
 // the schedule go out, and this runs on the present thread.
 inline int32_t g_schedLogged = 0;
 inline uint64_t g_schedLastIndex = ~0ull;
-inline int64_t g_schedCalls = 0;
 
-// Whether the call was refused (its gate said no) and how long it spent
-// inside. The refusals are the whole point: a refused call and a completed
-// one are indistinguishable from the outside, and pretending otherwise is
-// what made the previous build quietly do nothing.
-inline int64_t g_schedRefused = 0;
-inline int64_t g_schedWaitQpc = 0;
+// Refusals are the whole point: a refused call and a completed one are
+// indistinguishable from the outside, and pretending otherwise is what made
+// the previous build quietly do nothing. Their counters live in g_stats so
+// they roll over with the gap sample set they are reported next to.
 inline int64_t g_lastMultiplier = 0;
 
 // Blocking the current burst has cost so far, and what is left of the period
@@ -331,10 +330,6 @@ inline int64_t g_burstStepNs = 0;
 inline uint32_t g_lastTsIndex = 0;
 inline uint32_t g_lastTsCountPlus1 = 0;
 
-inline int64_t g_tsCalls = 0;
-inline int64_t g_tsRebased = 0;
-inline int64_t g_tsClamped = 0;
-
 // The provider's own gate, transcribed. Nothing is handed to the scheduler
 // unless it would actually run.
 inline bool SchedulerUsable(void* ctx)
@@ -347,14 +342,14 @@ inline bool SchedulerUsable(void* ctx)
 // Measured spacing between two consecutive paced frames, and the window the
 // numbers are reported over. The gap is the only direct evidence that the
 // frames come out evenly - everything else here is a claim about intent.
-inline int64_t g_lastPacedQpc = 0;
-inline int64_t g_gapSumQpc = 0;
-inline int64_t g_gapMinQpc = 0;
-inline int64_t g_gapMaxQpc = 0;
-inline int32_t g_gapCount = 0;
-inline int64_t g_statsDeadline = 0;
-
-constexpr int64_t StatsWindowNs = 5000000000LL; // 5 s
+//
+// All reported counters live in one five-second window: the gap samples, the
+// scheduler calls/inside time and the deadline rebases/clamps are reset
+// together, so a report never pairs a five-second gap average with a
+// process-lifetime call count. The first frame after a reset only anchors the
+// baseline and creates no gap. XeFGPacingStats.h is pure and clock-injected,
+// which is what lets the offline pin drive it with a fake clock.
+inline XeFGPacingStats::Aggregator g_stats;
 
 inline int64_t NsFromQpc(int64_t delta) { return g_freq.QuadPart > 0 ? (delta * 1000000000LL) / g_freq.QuadPart : 0; }
 
@@ -362,14 +357,7 @@ inline int64_t QpcFromNs(int64_t ns) { return g_freq.QuadPart > 0 ? (ns * g_freq
 
 inline double MsFromQpc(int64_t qpc) { return g_freq.QuadPart > 0 ? (qpc * 1000.0) / g_freq.QuadPart : 0.0; }
 
-inline void ResetStats(int64_t nowQpc)
-{
-    g_gapSumQpc = 0;
-    g_gapMinQpc = 0;
-    g_gapMaxQpc = 0;
-    g_gapCount = 0;
-    g_statsDeadline = nowQpc + QpcFromNs(StatsWindowNs);
-}
+inline void ResetStats(int64_t nowQpc) { g_stats.Reset(nowQpc); }
 
 // The burst's spacing only exists on screen if the frames actually arrive
 // apart, so report what was measured rather than what was intended. One line
@@ -377,33 +365,31 @@ inline void ResetStats(int64_t nowQpc)
 // pacing is real; if max is a multiple of target, frames are still clumping.
 inline void ReportStats(int64_t multiplier)
 {
-    if (g_gapCount <= 0)
+    const auto& window = g_stats.Current();
+
+    if (window.frames <= 0)
         return;
 
     // The real frame period is here because it decides whether even perfect
     // pacing can be shown: a present rate above the panel's refresh rate
     // cannot be displayed evenly no matter how well the frames are spaced.
     //
-    // `refused` is the number that says whether the scheduler was really
-    // doing anything. If it equals the call count, every call was a no-op
-    // and the wall clock should have been the one pacing.
-    // The pairing below is load bearing, and it fails silently: fmt ignores
-    // surplus arguments, so an over-supplied call looks fine, but a `{:.2f}`
+    // Every counter below comes out of the same window as the gap samples.
+    // The pairing is load bearing, and it fails silently: fmt ignores surplus
+    // arguments, so an over-supplied call looks fine, but a `{:.3f}`
     // landing on one of the counters throws fmt::format_error at runtime.
     // LOG_INFO has no catch around it (see SysUtils.h) and this runs on the
     // present thread, so that throw unwinds straight out of the hook and the
     // pacing stops for the rest of the session - with nothing in the log to
     // say so, because the line that would have said it is the one throwing.
-    // Count the placeholders before touching this. check_reportstats_args.py
-    // in _analysis does it, and prints the pairing as compiled.
+    // Count the placeholders before touching this.
     LOG_INFO("XeFG pacing: {}X, real frame {:.2f} ms ({:.1f} fps), target {:.2f} ms/frame; "
-             "gap {:.2f} avg / {:.2f} min / {:.2f} max ms over {} frames; "
-             "scheduler {} calls, {} refused, {:.2f} ms avg inside; "
-             "deadlines {} calls, {} rebased, {} clamped; render-est {:.2f} ms, fed {:.2f} ms",
+             "frames {} gap_avg_ms {:.3f} gap_min_ms {:.3f} gap_max_ms {:.3f}; "
+             "scheduler_calls {} refused {} inside_ms {:.3f}; rebased {} clamped {}",
              multiplier, g_periodNs / 1000000.0, g_periodNs > 0 ? 1e9 / g_periodNs : 0.0, MsFromQpc(g_intervalQpc),
-             MsFromQpc(g_gapSumQpc / g_gapCount), MsFromQpc(g_gapMinQpc), MsFromQpc(g_gapMaxQpc), g_gapCount,
-             g_schedCalls, g_schedRefused, g_schedCalls > 0 ? MsFromQpc(g_schedWaitQpc / g_schedCalls) : 0.0, g_tsCalls,
-             g_tsRebased, g_tsClamped, g_renderTimeNs / 1000000.0, g_fedFrameTimeMs);
+             window.frames, MsFromQpc(window.AvgGapQpc()), MsFromQpc(window.gapMinQpc),
+             MsFromQpc(window.gapMaxQpc), window.schedulerCalls, window.schedulerRefused,
+             MsFromQpc(window.AvgInsideQpc()), window.rebased, window.clamped);
 }
 
 // What the frames actually did, as opposed to what the pacing asked them to
@@ -411,26 +397,9 @@ inline void ReportStats(int64_t multiplier)
 // builds - the scheduler path is not exempt from being measured.
 inline void RecordGap(int64_t endQpc)
 {
-    if (g_lastPacedQpc != 0)
-    {
-        const int64_t gap = endQpc - g_lastPacedQpc;
+    g_stats.RecordGap(endQpc);
 
-        g_gapSumQpc += gap;
-
-        if (g_gapCount == 0 || gap < g_gapMinQpc)
-            g_gapMinQpc = gap;
-
-        if (gap > g_gapMaxQpc)
-            g_gapMaxQpc = gap;
-
-        g_gapCount++;
-    }
-
-    g_lastPacedQpc = endQpc;
-
-    if (g_statsDeadline == 0)
-        ResetStats(endQpc);
-    else if (endQpc >= g_statsDeadline)
+    if (g_stats.Due(endQpc))
     {
         ReportStats(g_lastMultiplier);
         ResetStats(endQpc);
@@ -642,12 +611,8 @@ inline void ScheduleFrame(void* ctx, uint8_t* burst, uint64_t index)
     LARGE_INTEGER after;
     QueryPerformanceCounter(&after);
 
-    g_schedCalls++;
+    g_stats.NoteSchedulerCall(after.QuadPart - before.QuadPart, !scheduled);
 
-    if (!scheduled)
-        g_schedRefused++;
-
-    g_schedWaitQpc += after.QuadPart - before.QuadPart;
     g_burstBlockQpc += after.QuadPart - before.QuadPart;
 
     if (g_schedLogged < SchedLogLimit && index != g_schedLastIndex)
@@ -818,13 +783,12 @@ inline void* TsDetour(void* a1, int64_t* out, void* lookup, void* timing, uint32
     if (unit <= 0)
         return result;
 
-    g_tsCalls++;
-
     // A burst begins at index 1. The other two clauses catch anything that
     // does not look like a fresh burst - a first call that is not index 1,
     // a multiplier change, a repeated index - and re-anchor instead of
     // stepping from a stale schedule.
     const bool fresh = index == 1 || index <= g_lastTsIndex || countPlus1 != g_lastTsCountPlus1;
+    bool clamped = false;
 
     if (fresh)
     {
@@ -845,18 +809,19 @@ inline void* TsDetour(void* a1, int64_t* out, void* lookup, void* timing, uint32
             if (clampedUnit < nativeUnit)
             {
                 nativeUnit = clampedUnit;
-                g_tsClamped++;
+                clamped = true;
             }
         }
 
         g_nextDeadlineNs = *out + static_cast<int64_t>(index) * (unit - nativeUnit);
         g_burstStepNs = unit;
-        g_tsRebased++;
     }
     else
     {
         g_nextDeadlineNs += g_burstStepNs;
     }
+
+    g_stats.NoteDeadline(fresh, clamped);
 
     g_lastTsIndex = index;
     g_lastTsCountPlus1 = countPlus1;
@@ -874,25 +839,42 @@ inline bool WriteVerified(uint8_t* dst, const uint8_t* bytes, uint32_t size)
         return false;
 
     memcpy(dst, bytes, size);
-    FlushInstructionCache(GetCurrentProcess(), dst, size);
+
+    // The flush must actually happen and must be reported: skipping it leaves
+    // the core free to keep executing the old thunk bytes.
+    const bool flushed = FlushInstructionCache(GetCurrentProcess(), dst, size) != FALSE;
 
     DWORD ignored = 0;
-    VirtualProtect(dst, size, oldProtect, &ignored);
 
-    return memcmp(dst, bytes, size) == 0;
+    if (!VirtualProtect(dst, size, oldProtect, &ignored))
+        return false;
+
+    return flushed && memcmp(dst, bytes, size) == 0;
 }
 
-// Redirects one 16 byte thunk slot to `detour` and reports the provider
+// Redirects one 16 byte thunk slot to detour and reports the provider
 // function it used to reach. Every entry of the table has the same shape -
-// a 5 byte E9 rel32 and 11 bytes of int3 - so a 14 byte `jmp qword ptr
-// [rip+0]` fits it exactly, with no instruction to relocate and no code
-// cave. Verified before writing: the slot must still hold what we expect.
+// a 5 byte E9 rel32 and 11 bytes of int3 - so a 14 byte "jmp qword ptr
+// [rip+0]" fits it exactly, with no instruction to relocate and no code
+// cave. PeGuard checks the slot, its target and the int3 padding before the
+// live bytes are compared; a write that does not verify restores the slot and
+// verifies the restore.
 inline bool HookThunk(uint8_t* base, uint32_t rva, uint32_t targetRva, const uint8_t* expected, void* detour,
                       void** nativeOut)
 {
-    uint8_t* thunk = base + rva;
+    const char* refusal = PeGuard::ValidateThunkSlot(base, rva, targetRva, expected, PresentThunkSize);
 
-    if (memcmp(thunk, expected, PresentThunkSize) != 0)
+    if (refusal != nullptr)
+    {
+        LOG_WARN("XeFG pacing: thunk at {:#x} refused: {}", rva, refusal);
+        return false;
+    }
+
+    uint8_t* thunk = base + rva;
+    uint8_t original[PresentThunkSize];
+    memcpy(original, thunk, PresentThunkSize);
+
+    if (memcmp(original, expected, PresentThunkSize) != 0)
     {
         LOG_WARN("XeFG pacing: thunk at {:#x} has unexpected bytes, not hooking", rva);
         return false;
@@ -909,7 +891,11 @@ inline bool HookThunk(uint8_t* base, uint32_t rva, uint32_t targetRva, const uin
 
     if (!WriteVerified(thunk, replacement, PresentThunkSize))
     {
-        LOG_WARN("XeFG pacing: failed to write the thunk at {:#x}", rva);
+        LOG_WARN("XeFG pacing: failed to write the thunk at {:#x}, restoring it", rva);
+
+        if (!WriteVerified(thunk, original, PresentThunkSize))
+            LOG_ERROR("XeFG pacing: thunk at {:#x} could not be restored after a failed write", rva);
+
         return false;
     }
 
@@ -919,8 +905,10 @@ inline bool HookThunk(uint8_t* base, uint32_t rva, uint32_t targetRva, const uin
 }
 
 // Redirects the present thunk at 0x25C0 through Detour. Safe to call more
-// than once, and a failure just leaves the provider presenting the way it
-// always did.
+// than once. The three thunks are installed as one transaction: all of them
+// are validated and compared before the first write, and a failed write
+// restores and verifies everything written so far, so a refused install
+// leaves the provider byte-identical.
 inline bool Install(uint8_t* base)
 {
     if (g_enabled)
@@ -953,12 +941,8 @@ inline bool Install(uint8_t* base)
     g_pacedFrames = 0;
     g_pacedBursts = 0;
     g_loggedFirstBurst = false;
-    g_lastPacedQpc = 0;
     g_schedLogged = 0;
     g_schedLastIndex = ~0ull;
-    g_schedCalls = 0;
-    g_schedRefused = 0;
-    g_schedWaitQpc = 0;
     g_lastMultiplier = 0;
     g_burstBlockQpc = 0;
     g_renderTimeNs = 0;
@@ -968,54 +952,100 @@ inline bool Install(uint8_t* base)
     g_burstStepNs = 0;
     g_lastTsIndex = 0;
     g_lastTsCountPlus1 = 0;
-    g_tsCalls = 0;
-    g_tsRebased = 0;
-    g_tsClamped = 0;
-    ResetStats(0);
 
-    void* native = nullptr;
+    // The window clock is the same QueryPerformanceCounter the pacing uses;
+    // every counter in g_stats starts at zero and rolls over together.
+    g_stats.SetFrequency(g_freq.QuadPart);
 
-    if (!HookThunk(base, PresentThunkRva, NativePresentRva, PresentThunkExpected, &Detour, &native))
+    LARGE_INTEGER statsNow;
+    QueryPerformanceCounter(&statsNow);
+    ResetStats(statsNow.QuadPart);
+
+    // Preflight the whole set before the first write. Nothing below may touch
+    // a byte if one of the three thunks is malformed, out of .text, padded
+    // with something other than int3, or simply not the expected build.
+    const char* refusal =
+        PeGuard::ValidateThunkSlot(base, PresentThunkRva, NativePresentRva, PresentThunkExpected, PresentThunkSize);
+
+    if (refusal == nullptr)
+        refusal = PeGuard::ValidateThunkSlot(base, SchedThunkRva, SchedFnRva, SchedThunkExpected, PresentThunkSize);
+
+    if (refusal == nullptr)
+        refusal =
+            PeGuard::ValidateThunkSlot(base, TimestampThunkRva, TimestampFnRva, TimestampThunkExpected, PresentThunkSize);
+
+    if (refusal != nullptr)
+    {
+        LOG_WARN("XeFG pacing: refusing the whole hook set: {}", refusal);
+        return false;
+    }
+
+    if (memcmp(base + PresentThunkRva, PresentThunkExpected, PresentThunkSize) != 0 ||
+        memcmp(base + SchedThunkRva, SchedThunkExpected, PresentThunkSize) != 0 ||
+        memcmp(base + TimestampThunkRva, TimestampThunkExpected, PresentThunkSize) != 0)
+    {
+        LOG_WARN("XeFG pacing: at least one thunk has unexpected live bytes, refusing the whole set");
+        return false;
+    }
+
+    // Snapshots for the transaction rollback below. They are taken before
+    // any write, so a refused install can put the image back exactly.
+    uint8_t presentBefore[PresentThunkSize];
+    uint8_t schedBefore[PresentThunkSize];
+    memcpy(presentBefore, base + PresentThunkRva, PresentThunkSize);
+    memcpy(schedBefore, base + SchedThunkRva, PresentThunkSize);
+
+    void* presentNative = nullptr;
+
+    if (!HookThunk(base, PresentThunkRva, NativePresentRva, PresentThunkExpected, &Detour, &presentNative))
         return false;
 
-    g_native = reinterpret_cast<PresentFn>(native);
-    g_ringSnapshot = reinterpret_cast<RingSnapshotFn>(base + RingSnapshotFnRva);
+    // The scheduler is reached through its thunk rather than called at
+    // 0x21EE30 directly, so that the provider's own call for the burst's
+    // last frame flows through the same path. The native pointer is set from
+    // the RVA before the thunk is written, so that the forwarder can never
+    // observe the thunk live and the pointer still null.
+    g_schedNative = reinterpret_cast<SchedFn>(base + SchedFnRva);
 
+    void* ignoredNative = nullptr;
+
+    if (!HookThunk(base, SchedThunkRva, SchedFnRva, SchedThunkExpected, &SchedForwarder, &ignoredNative))
+    {
+        g_schedNative = nullptr;
+
+        if (!WriteVerified(base + PresentThunkRva, presentBefore, PresentThunkSize))
+            LOG_ERROR("XeFG pacing: failed to restore the present thunk after a refused scheduler hook");
+
+        return false;
+    }
+
+    // Last, because it is the one that changes the arithmetic rather than
+    // the calls. A failure here restores the two hooks already written.
+    g_tsNative = reinterpret_cast<TimestampFn>(base + TimestampFnRva);
+
+    if (!HookThunk(base, TimestampThunkRva, TimestampFnRva, TimestampThunkExpected, &TsDetour, &ignoredNative))
+    {
+        g_tsNative = nullptr;
+        g_schedNative = nullptr;
+
+        const bool schedRestored = WriteVerified(base + SchedThunkRva, schedBefore, PresentThunkSize);
+        const bool presentRestored = WriteVerified(base + PresentThunkRva, presentBefore, PresentThunkSize);
+
+        if (!schedRestored || !presentRestored)
+            LOG_ERROR("XeFG pacing: failed to restore the thunk set after a refused deadline hook");
+
+        return false;
+    }
+
+    g_native = reinterpret_cast<PresentFn>(presentNative);
+    g_ringSnapshot = reinterpret_cast<RingSnapshotFn>(base + RingSnapshotFnRva);
     g_enabled = true;
 
     LOG_INFO("XeFG pacing: generated frames are paced above 2X (thunk {:#x} -> {:#x})", PresentThunkRva,
              reinterpret_cast<uint64_t>(&Detour));
-
-    // The scheduler is reached through its thunk rather than called at
-    // 0x21EE30 directly, so that the provider's own call for the burst's
-    // last frame flows through the same path. If the thunk is not what it
-    // should be, the pacing falls back to the wall clock - non-fatal.
-    //
-    // The native pointer is set from the RVA before the thunk is written,
-    // so that the forwarder can never observe the thunk live and the
-    // pointer still null.
-    g_schedNative = reinterpret_cast<SchedFn>(base + SchedFnRva);
-
-    if (HookThunk(base, SchedThunkRva, SchedFnRva, SchedThunkExpected, &SchedForwarder, &native))
-        LOG_INFO("XeFG pacing: scheduling every generated frame through the provider's own scheduler "
-                 "(thunk {:#x})",
-                 SchedThunkRva);
-    else
-    {
-        g_schedNative = nullptr;
-        LOG_WARN("XeFG pacing: no scheduler, falling back to the wall clock");
-    }
-
-    // Last, because it is the one that changes the arithmetic rather than
-    // the calls: without a scheduler there is nothing computing deadlines to
-    // correct, so this is only worth arming if the scheduler is live.
-    g_tsNative = reinterpret_cast<TimestampFn>(base + TimestampFnRva);
-
-    if (g_schedNative != nullptr &&
-        HookThunk(base, TimestampThunkRva, TimestampFnRva, TimestampThunkExpected, &TsDetour, &native))
-        LOG_INFO("XeFG pacing: deadlines come from the burst's own frame interval (thunk {:#x})", TimestampThunkRva);
-    else
-        g_tsNative = nullptr;
+    LOG_INFO("XeFG pacing: scheduling every generated frame through the provider's own scheduler (thunk {:#x})",
+             SchedThunkRva);
+    LOG_INFO("XeFG pacing: deadlines come from the burst's own frame interval (thunk {:#x})", TimestampThunkRva);
 
     return true;
 }

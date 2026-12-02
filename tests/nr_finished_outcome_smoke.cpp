@@ -23,9 +23,11 @@
 #include "../OptiScaler/dlssnr/DlssNr_Status.h"
 #include "../OptiScaler/dlssnr/DlssNr_StreamlinePicture.h"
 #include "../OptiScaler/dlssnr/DlssNr_FinishedReady.h"
+#include "../OptiScaler/dlssnr/DlssNr_FinishedLag.h"
 #include "../OptiScaler/dlssnr/DlssNr_MfgObserver.h"
 #include "../OptiScaler/dlssnr/DlssNr_PipelineCapture.h"
 #include "../OptiScaler/shaders/dlssnr/DlssNr_Guides.h"
+#include "../OptiScaler/shaders/dlssnr/DlssNr_FinishedPicture.h"
 #include "../OptiScaler/shaders/dlssnr/DlssNr_ActiveColor.h"
 #include "../OptiScaler/shaders/dlssnr/DlssNr_LateSlot.h"
 #include "../OptiScaler/shaders/dlssnr/DlssNr_SeamClock.h"
@@ -60,7 +62,7 @@ class Config
     Setting<float> DlssNrWorkingScale { 1 }, DlssNrMaxRatio { 8 };
 #ifdef T5_DEFERRED_R1
     Setting<unsigned> DlssNrDebugView, DlssNrCompare, DlssNrPrivateUpscaler, ExposureResourceBarrier;
-    Setting<bool> DlssNrShowSkinMask;
+    Setting<bool> DlssNrShowSkinMask, DlssNrHoldDedup, DlssNrWeakStabilization;
     Setting<float> DlssNrResidualAcrossRrBlend { .08f }, DlssNrResidualConfidenceSensitivity;
     Setting<float> FsrCameraNear { .1f }, FsrCameraFar { 1000 }, FsrVerticalFov, FsrHorizontalFov;
 #endif
@@ -126,6 +128,7 @@ struct LifetimeService
     void Submitted(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*) {}
 #ifdef T5_DEFERRED_R1
     void BeginGeneration() {}
+    std::function<bool()> CompletionProbe(ID3D12GraphicsCommandList*) { return [] { return true; }; } // fixture drains between frames
     template <class F> void Retire(F f) { f(); } // called only after owned tail completion
 #endif
 };
@@ -183,6 +186,7 @@ class DlssNr_Dx12
         DlssNr_Dx12& shader;
         std::recursive_mutex mutex;
         DlssNr::OutputStatus outputStatus;
+        DlssNr::ModelFacts modelFacts;
         ID3D12CommandList* outputCommands = nullptr;
         std::shared_ptr<DlssNr::PipelineCaptureFrame> pipelineCapture;
         struct Nr
@@ -246,6 +250,7 @@ class DlssNr_Dx12
         struct Hold
         {
             bool active = false;
+            bool verifiedReplay = false;
             uint64_t generation = 0;
             ID3D12CommandList* captureCommands = nullptr;
         } inputHold;

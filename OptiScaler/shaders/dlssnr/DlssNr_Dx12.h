@@ -96,8 +96,8 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
     void DiagnosePipeline(unsigned stage, ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
                           ID3D12Resource* color, uint32_t flags, bool rr, bool success = true);
     void BeginInputHold(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* params,
-                        const D3D12_RESOURCE_STATES* inputStates);
-    void EndInputHold(NVSDK_NGX_Parameter* params);
+                        const D3D12_RESOURCE_STATES* inputStates, bool ordinaryDlss);
+    void EndInputHold(NVSDK_NGX_Parameter* params, bool evaluated);
     bool ProcessSeam(ID3D12GraphicsCommandList* cmdList, NVSDK_NGX_Parameter* params, bool beforeUpscale,
                      ID3D12CommandQueue* queue, bool rayReconstruction, unsigned long long submissionEpoch,
                      bool interop = false, uint32_t featureFlags = 0,

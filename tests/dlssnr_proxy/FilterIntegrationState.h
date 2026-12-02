@@ -5,12 +5,13 @@
 // State storage and services, not model/filter/reference policy.
 struct FilterIntegrationShader
 {
+    unsigned rejectMode = UINT32_MAX;
     bool IsInit() const { return true; }
     bool DispatchPass(ID3D12GraphicsCommandList*, const DlssNrConstants& c, ID3D12Resource* src,
                       ID3D12Resource* model, ID3D12Resource* original, ID3D12Resource*, ID3D12Resource*,
                       ID3D12Resource* out, ID3D12Resource* keep, uint32_t* = nullptr)
     {
-        if (!FilterFixture::dispatchReady) return false;
+        if (!FilterFixture::dispatchReady || c.Mode == rejectMode) return false;
         FilterFixture::Record(0, src, model, original, out, keep, c);
         return true;
     }
@@ -120,6 +121,7 @@ struct DlssNr_Dx12
         };
         std::vector<std::unique_ptr<ID3D12Resource>> scratch;
         unsigned parked = 0, privateCalls = 0;
+#include "ScratchAllocationAdapter.inl"
         void ReleaseSurfacesIfFormatChanged(unsigned) {}
         void ParkNrResource(ID3D12Resource*& resource) { if (resource) ++parked; resource = nullptr; }
         ID3D12Resource* CreateScratch(ID3D12Device* device, unsigned format, unsigned w, unsigned h)

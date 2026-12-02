@@ -1,5 +1,6 @@
 #pragma once
 #include "DlssNr_Dx12_ModelState.h"
+#include "DlssNr_ScratchSlab.h"
 #include <dlssnr/DlssNr_Placement.h>
 #include <dlssnr/DlssNr_FinishedReady.h>
 #include <dlssnr/PassProfiles.h>
@@ -116,6 +117,8 @@ struct DlssNr_Dx12::State
                                             { NVSDK_NGX_Parameter_MotionVectors, "DLSSD.MotionVectors" },
                                             { NVSDK_NGX_Parameter_ExposureTexture, "DLSSD.ExposureTexture" } } };
         NrHoldParameters_Dx12 parameters;
+        std::function<bool()> captureComplete;
+        bool priorEvalSucceeded = false, verifiedReplay = false;
         D3D12_RESOURCE_DESC outputDesc {};
         bool active = false;
         unsigned route = 0;
@@ -128,7 +131,7 @@ struct DlssNr_Dx12::State
     void ReleaseInputHold();
 
     void BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
-                        const D3D12_RESOURCE_STATES* states);
+                        const D3D12_RESOURCE_STATES* states, bool ordinaryDlss);
 
     // Poll dlssnr-capture.trigger beside OptiScaler every 60 evaluations.
     void CheckCaptureTrigger();
@@ -136,6 +139,10 @@ struct DlssNr_Dx12::State
     DlssNr::GpuLifetime lifetime;
 
     void ParkNrResource(ID3D12Resource*& resource);
+    std::shared_ptr<DlssNr::Scratch::Slab> scratchSlab;
+    void RetireScratchSlab();
+    bool EnsureScratchSlab(ID3D12Device* device, DXGI_FORMAT format, DlssNr::ColorExtent native,
+                           DlssNr::ColorExtent work, bool crop, bool multi, bool super);
 
     void ReleaseSurfacesIfFormatChanged(DXGI_FORMAT needed);
     void ReleaseSupersamplers();
@@ -215,6 +222,9 @@ struct DlssNr_Dx12::State
             ID3D12Resource* accumulatedEdit[2] {};
             unsigned accumulatedIndex = 0;
             bool accumulationReadable = false, accumulationValid = false;
+            bool weakStabilization = false; // ordinary deferred SR only; RR owns its existing accumulator
+            uint64_t heldGeneration = 0;
+            std::function<bool()> composedComplete;
             bool smallReadable = false, reset = true, failed = false;
             bool rayReconstruction = false, finishedPicture = false, privateRr = false;
             DlssNr::PrivateUpscaler backend = DlssNr::PrivateUpscaler::DLSS;
@@ -281,6 +291,7 @@ struct DlssNr_Dx12::State
             NVSDK_NGX_Parameter* caller = nullptr;
             ID3D12Resource* output = nullptr;
             float scale = 1;
+            bool reuseComposed = false;
         } pending;
 
         void Say(const std::string& text);

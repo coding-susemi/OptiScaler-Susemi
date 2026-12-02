@@ -41,10 +41,16 @@
 // identity refuses BEFORE any byte is written and before pacing is installed
 // (fail-closed). The per-byte expected-bytes checks below remain as defence in
 // depth for recognised-identity images.
+//
+// v11.6 hardening: every enabled patch is validated as a whole before the
+// first write - .text boundary, replacement size, immediate offset, E9 jump
+// target, and no overlap with another patch - and a rollback now verifies the
+// restored bytes instead of assuming the write took.
 
 #include "SysUtils.h"
 #include "Logger.h"
 #include "Config.h"
+#include "PeGuard.h"
 #include "XeFGPacing.h"
 
 class XeFGUnlock
@@ -68,12 +74,11 @@ class XeFGUnlock
         }
 
         auto* base = reinterpret_cast<uint8_t*>(module);
-        auto* nt = NtHeaders(base);
-        auto* text = FindSection(base, ".text");
+        auto* nt = PeGuard::Headers(base);
 
-        if (nt == nullptr || text == nullptr)
+        if (nt == nullptr || PeGuard::FindSection(base, ".text", IMAGE_SCN_MEM_EXECUTE) == nullptr)
         {
-            LOG_WARN("XeFG unlock: provider has no usable PE headers, skipping");
+            LOG_WARN("XeFG unlock: provider has no usable PE32+ headers with an executable .text, skipping");
             return false;
         }
 
@@ -131,31 +136,59 @@ class XeFGUnlock
         int32_t appliedCount = 0;
         int32_t skipped = 0;
 
-        for (const auto& patch : patches)
+        // Phase 1: validate every enabled patch and the live bytes under it.
+        // Nothing is written unless the whole table passes, so a malformed
+        // image cannot leave a partially patched provider behind.
+        for (int32_t i = 0; i < PatchCount; i++)
         {
+            const auto& patch = patches[i];
+
             if (!patch.enabled)
             {
                 skipped++;
                 continue;
             }
 
-            if (!Contains(text, patch.rva, patch.size))
+            const char* refusal = ValidatePatch(base, patch);
+
+            if (refusal != nullptr)
             {
-                LOG_WARN("XeFG unlock: {} at {:#x} falls outside .text, aborting", patch.name, patch.rva);
-                Rollback(applied, appliedCount);
+                LOG_WARN("XeFG unlock: {} at {:#x} refused: {}, no bytes changed", patch.name, patch.rva, refusal);
                 return false;
             }
+
+            for (int32_t j = 0; j < i; j++)
+            {
+                const auto& other = patches[j];
+
+                if (!other.enabled)
+                    continue;
+
+                if (patch.rva < other.rva + other.size && other.rva < patch.rva + patch.size)
+                {
+                    LOG_WARN("XeFG unlock: {} at {:#x} overlaps {} at {:#x}, no bytes changed", patch.name, patch.rva,
+                             other.name, other.rva);
+                    return false;
+                }
+            }
+
+            if (memcmp(base + patch.rva, patch.expected, patch.size) != 0)
+            {
+                LOG_WARN("XeFG unlock: {} at {:#x} has unexpected bytes ({}), no bytes changed", patch.name, patch.rva,
+                         ToHex(base + patch.rva, patch.size));
+                return false;
+            }
+        }
+
+        // Phase 2: apply. A write that does not verify rolls the whole set
+        // back and re-verifies it, so "refused" means byte-identical to the
+        // provider's own image.
+        for (const auto& patch : patches)
+        {
+            if (!patch.enabled)
+                continue;
 
             uint8_t* dst = base + patch.rva;
-
-            if (memcmp(dst, patch.expected, patch.size) != 0)
-            {
-                LOG_WARN("XeFG unlock: {} at {:#x} has unexpected bytes ({}), aborting", patch.name, patch.rva,
-                         ToHex(dst, patch.size));
-                Rollback(applied, appliedCount);
-                return false;
-            }
-
             uint8_t buffer[16] {};
             const uint8_t* replacement = patch.replacement;
 
@@ -171,8 +204,11 @@ class XeFGUnlock
 
             if (!WriteVerified(dst, replacement, patch.size))
             {
-                LOG_WARN("XeFG unlock: {} at {:#x} failed write verification, aborting", patch.name, patch.rva);
-                Rollback(applied, appliedCount);
+                LOG_WARN("XeFG unlock: {} at {:#x} failed write verification, rolling back", patch.name, patch.rva);
+
+                if (!Rollback(applied, appliedCount))
+                    LOG_ERROR("XeFG unlock: rollback of {} patch(es) did not verify", appliedCount);
+
                 return false;
             }
 
@@ -230,74 +266,76 @@ class XeFGUnlock
 
     inline static bool _applied = false;
 
-    static IMAGE_NT_HEADERS* NtHeaders(uint8_t* base)
+    // Everything that can be checked without writing. nullptr means valid.
+    static const char* ValidatePatch(const uint8_t* base, const Patch& patch)
     {
-        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+        if (patch.size == 0 || patch.size > 16)
+            return "patch size is outside the 16 byte staging buffer";
 
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-            return nullptr;
+        if (patch.immOffset < -1 ||
+            (patch.immOffset >= 0 && static_cast<uint32_t>(patch.immOffset) + 4 > patch.size))
+            return "immediate offset is outside the replacement";
 
-        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        if (const char* refusal = PeGuard::ValidateExecutableRange(base, patch.rva, patch.size))
+            return refusal;
 
-        return nt->Signature == IMAGE_NT_SIGNATURE ? nt : nullptr;
-    }
+        // U1 turns a conditional jump into a 5 byte E9; its displacement is
+        // part of the replacement, so it is a jump target that must stay in
+        // .text too.
+        uint32_t target = 0;
 
-    static const IMAGE_SECTION_HEADER* FindSection(uint8_t* base, const char* name)
-    {
-        auto* nt = NtHeaders(base);
-
-        if (nt == nullptr)
-            return nullptr;
-
-        auto* section = IMAGE_FIRST_SECTION(nt);
-
-        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, section++)
-        {
-            if (strncmp(reinterpret_cast<const char*>(section->Name), name, IMAGE_SIZEOF_SHORT_NAME) == 0)
-                return section;
-        }
+        if (PeGuard::Rel32Target(patch.rva, patch.replacement, patch.size, target) &&
+            PeGuard::ValidateExecutableRange(base, target, 1) != nullptr)
+            return "patch jump target lies outside .text";
 
         return nullptr;
     }
 
-    static bool Contains(const IMAGE_SECTION_HEADER* section, uint32_t rva, uint32_t size)
-    {
-        uint32_t start = section->VirtualAddress;
-        uint32_t end = start + section->Misc.VirtualSize;
-
-        return rva >= start && rva + size <= end;
-    }
-
-    static void WriteRaw(uint8_t* dst, const uint8_t* bytes, uint32_t size)
+    static bool WriteRaw(uint8_t* dst, const uint8_t* bytes, uint32_t size)
     {
         DWORD oldProtect = 0;
 
         if (!VirtualProtect(dst, size, PAGE_EXECUTE_READWRITE, &oldProtect))
-            return;
+            return false;
 
         memcpy(dst, bytes, size);
-        FlushInstructionCache(GetCurrentProcess(), dst, size);
+
+        // A stale instruction cache is a silent patch failure on x86 only in
+        // theory, but the call itself must not be skipped: report whether it
+        // succeeded so a failed flush cannot pass as an applied patch.
+        const bool flushed = FlushInstructionCache(GetCurrentProcess(), dst, size) != FALSE;
 
         DWORD ignored = 0;
-        VirtualProtect(dst, size, oldProtect, &ignored);
+
+        if (!VirtualProtect(dst, size, oldProtect, &ignored))
+            return false;
+
+        return flushed;
     }
 
     static bool WriteVerified(uint8_t* dst, const uint8_t* bytes, uint32_t size)
     {
-        WriteRaw(dst, bytes, size);
-        return memcmp(dst, bytes, size) == 0;
+        return WriteRaw(dst, bytes, size) && memcmp(dst, bytes, size) == 0;
     }
 
-    static void Rollback(const Edited* applied, int32_t count)
+    static bool Rollback(const Edited* applied, int32_t count)
     {
         if (count == 0)
-            return;
+            return true;
 
         // Undo newest first so the image ends up exactly as the provider shipped it.
-        for (int32_t i = count - 1; i >= 0; i--)
-            WriteRaw(applied[i].dst, applied[i].original, applied[i].size);
+        int32_t failed = 0;
 
-        LOG_INFO("XeFG unlock: rolled back {} patch(es)", count);
+        for (int32_t i = count - 1; i >= 0; i--)
+        {
+            if (!WriteVerified(applied[i].dst, applied[i].original, applied[i].size))
+                failed++;
+        }
+
+        if (failed == 0)
+            LOG_INFO("XeFG unlock: rolled back {} patch(es), restored bytes verified", count);
+
+        return failed == 0;
     }
 
     static std::string ToHex(const uint8_t* bytes, uint32_t size)

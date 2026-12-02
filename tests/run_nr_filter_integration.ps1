@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Contracts','Shaders','Product','Binding')][string]$Tier,
+    [ValidateSet('Contracts','ScratchWrites','Shaders','Product','Binding')][string]$Tier,
     [Parameter(Mandatory=$true)][string]$EvidenceRoot,
     [string]$ContractsRoot,
     [string]$AcceptedReferenceRoot,
@@ -39,7 +39,7 @@ try {
         if (($text.Split(@($old),[StringSplitOptions]::None).Count-1) -ne 1) { throw "Source anchor drift: $old" }
         $text.Replace($old,$new)
     }
-    if ($Tier -eq 'Contracts') {
+    if ($Tier -in @('Contracts','ScratchWrites')) {
         New-Item -ItemType Directory -Path "$out/proxies" | Out-Null
         foreach ($header in @('pch.h','Config.h','Logger.h','d3d12.h','proxies/NVNGX_Proxy.h')) {
             Write-Generated "$out/$header" '// Typed dependency supplied by MockNgx.h.'
@@ -65,8 +65,8 @@ try {
         Write-Generated "$out/proxy-production.inc" (Without-Includes ([IO.File]::ReadAllText($proxyPath)))
         $proxyDefine = '/DNR_PROXY_SOURCE=\"' + $out.Replace('\','/') + '/proxy-production.inc\"'
         $models = [IO.File]::ReadAllText("$repo/OptiScaler/shaders/dlssnr/DlssNr_Dx12_Models.cpp")
-        $encode = [IO.File]::ReadAllText("$repo/OptiScaler/shaders/dlssnr/DlssNr_Dx12_Encode.cpp")
-        $run = [IO.File]::ReadAllText("$repo/OptiScaler/shaders/dlssnr/DlssNr_Dx12_Run.cpp")
+        $encode = [IO.File]::ReadAllText("$repo/OptiScaler/shaders/dlssnr/DlssNr_Dx12_Encode.cpp").Replace("`r`n","`n")
+        $run = [IO.File]::ReadAllText("$repo/OptiScaler/shaders/dlssnr/DlssNr_Dx12_Run.cpp").Replace("`r`n","`n")
         $proxyServices = [IO.File]::ReadAllText("$PSScriptRoot/dlssnr_proxy/ProxyTests.cpp")
         $start = $proxyServices.IndexOf('namespace DlssNr::NgxDiagnostics')
         $end = $proxyServices.IndexOf('#include "ModelPreparation.h"')
@@ -75,6 +75,16 @@ try {
         Write-Generated "$out/models-production.inc" (Without-Includes $models)
         Write-Generated "$out/encode-production.inc" (Without-Includes $encode)
         Write-Generated "$out/run-production.inc" (Without-Includes $run)
+        if ($Tier -eq 'ScratchWrites') {
+            # The mock boundary includes the three production bodies above. An include name
+            # resolved via /I works on paths containing spaces as well.
+            Invoke-Native 'cl.exe' @('/nologo','/std:c++20','/EHsc','/W4','/DNR_FILTER_INTEGRATION',
+                '/DNR_PROXY_SOURCE=\"proxy-production.inc\"',"/FI$PSScriptRoot/dlssnr_proxy/MockNgx.h",
+                "/I$out","/I$repo/external/nvngx_dlss_sdk","/I$repo/OptiScaler",
+                "/Fo$out/scratch.obj","/Fe$out/scratch.exe","$PSScriptRoot/dlssnr_proxy/FilterIntegration.cpp") 'scratch-compile'
+            Invoke-Native "$out/scratch.exe" @('--scratch-writes') 'scratch-write-contracts'
+            return
+        }
         $historySeed = Replace-One $models 'PassSettings(cfg, pass, uiCorrection, effectiveInputFilter, effectiveSignalEncoding)' 'PassSettings(cfg, pass, uiCorrection, 0u, effectiveSignalEncoding)'
         Write-Generated "$out/history-seed.inc" (Without-Includes $historySeed)
         $referenceSeed = Replace-One $run 'superDownOk ? nr.colorCopy : modelInput' 'superDownOk ? nr.colorCopy : nr.colorCopy'
@@ -87,8 +97,8 @@ try {
             DlssNr_Common::SetInputFilter(down, width, height,
                 static_cast<uint32_t>(cfg.DlssNrInputFilter.value_or_default()),
                 outputStatus.optionContext.nativeDx12);
-            shader.DispatchPass(cmdList, down, modelInput, nullptr, nullptr, nullptr, nullptr, nr.colorSmall,
-                                nullptr);
+            if (shader.DispatchPass(cmdList, down, modelInput, nullptr, nullptr, nullptr, nullptr, nr.colorSmall,
+                                    nullptr)) {}
 '@
         $newBlock = @'
             const bool filterSupported = DlssNr_Common::SetInputFilter(down, width, height,
@@ -100,7 +110,7 @@ try {
                 outputStatus.inputFilterOverrideSupported = filterSupported;
             }
 '@
-        $encodeRecovery = Replace-One $encode $newBlock $oldBlock
+        $encodeRecovery = Replace-One $encode ($newBlock.Replace("`r`n","`n")) ($oldBlock.Replace("`r`n","`n"))
         Write-Generated "$out/current-filter-caller-recovery.cpp" $callerRecovery
         Write-Generated "$out/current-filter-encode-recovery.cpp" $encodeRecovery
         if (!$AcceptedReferenceRoot) { throw 'Accepted immutable filter Contracts reference root required' }

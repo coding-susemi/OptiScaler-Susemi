@@ -11,6 +11,7 @@
 #include <cstddef>
 #include "../OptiScaler/shaders/dlssnr/DlssNr_Common.h"
 #include "../OptiScaler/shaders/dlssnr/DlssNr_ResidualPair.h"
+#include "../OptiScaler/dlssnr/DlssNr_HoldPolicy.h"
 #include "../OptiScaler/shaders/dlssnr/precompile/dlssnr_residual_Shader.h"
 using Microsoft::WRL::ComPtr;
 struct Pixel
@@ -131,6 +132,15 @@ try
     // The restored host path composes at INPUT resolution, then lets the existing private
     // upscaler enlarge its encoded difference. No extra strength or spatial enlargement here.
     const auto accumulated = result;
+    auto weak = c;
+    weak.ResidualBlend = DlssNr::ResidualCurrentWeight(true, true, .08f);
+    const auto weakEdit = run(weak, base, model, history, motion);
+    expect(closeFloat(weakEdit[0].r, 1.85f) && closeFloat(weakEdit[0].g, -1.4f),
+           "Weak stabilization must retain exactly 15% of valid reprojected history");
+    weak.ResidualHistoryValid = 0;
+    weak.ResidualBlend = DlssNr::ResidualCurrentWeight(true, false, .08f);
+    const auto cut = run(weak, base, model, history, motion);
+    expect(closeFloat(cut[0].r, 2.f) && closeFloat(cut[0].g, -2.f), "Weak filter retained history on a cut");
     c.ResidualConfidenceSensitivity = 0.1f;
     const auto responsive = run(c, base, model, history, motion);
     expect(closeFloat(responsive[0].r, 2) && closeFloat(responsive[0].g, -2), "Confidence gate retained stale history");

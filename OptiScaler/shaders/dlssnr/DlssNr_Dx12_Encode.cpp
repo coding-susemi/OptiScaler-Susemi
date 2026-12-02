@@ -14,7 +14,6 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
     const auto width = nr.width, height = nr.height;
     const auto workWidth = nr.workWidth, workHeight = nr.workHeight;
     const auto workScale = context.workScale;
-    const bool targetSupportsUav = context.targetSupportsUav;
     const bool reduced = workWidth != width || workHeight != height;
     const bool isHdrBuffer = frame.ColourIsLinearHdr;
     const auto TransitionTarget = [&](D3D12_RESOURCE_STATES to)
@@ -182,8 +181,10 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
         outputStatus.signalEncodingOverrideSupported = signalSupported;
     }
 
-    if (targetSupportsUav)
-        TransitionTarget(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    else
+        return; // Neither scratch UAV has a valid first write. modelInput remains null.
+
+    // Keep target readable until the resolve actually writes it (or FinishColor restores it).
     // The transitions double as the wait for the encode's writes.
     Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -253,6 +254,16 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
             {
                 outputStatus.inputFilter = down.InputFilter;
                 outputStatus.inputFilterOverrideSupported = filterSupported;
+            }
+            else
+            {
+                // The native pair was written, but the work-sized model input was not.
+                Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                modelInput = nullptr;
+                return;
             }
             Barrier(cmdList, nr.colorSmall, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);

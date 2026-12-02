@@ -8,12 +8,13 @@
 
 # OptiScaler Susemi Edition
 
-v11.5.1 integrates the current Susemi features and installer with finished-picture
-NR extent/MV adaptation and owner-scoped application-phase repair.
+v11.6 integrates the current Susemi features and installer with NR single-heap
+DX12 resource placement, XeFG `.text` boundary validation and 5-second pacing
+telemetry, and opt-in `HoldDedup` / `WeakStabilization` controls (off by default).
 
-[![Latest release](https://img.shields.io/badge/Download-latest-green?style=for-the-badge&logo=github&logoColor=white)](https://github.com/grim-susemi/OptiScaler-Susemi/releases/latest)
-[![One-click installer](https://img.shields.io/badge/One--click-Installer-blueviolet?style=for-the-badge&logo=github&logoColor=white)](https://github.com/grim-susemi/OptiScaler-Susemi/releases/latest)
-[![Total downloads](https://img.shields.io/github/downloads/grim-susemi/OptiScaler-Susemi/total?style=for-the-badge&logo=github&logoColor=white&label=Total%20downloads)](https://github.com/grim-susemi/OptiScaler-Susemi/releases)
+[![Latest release](https://img.shields.io/badge/Download-latest-green?style=for-the-badge&logo=github&logoColor=white)](https://github.com/coding-susemi/OptiScaler-Susemi/releases/latest)
+[![One-click installer](https://img.shields.io/badge/One--click-Installer-blueviolet?style=for-the-badge&logo=github&logoColor=white)](https://github.com/coding-susemi/OptiScaler-Susemi/releases/latest)
+[![Total downloads](https://img.shields.io/github/downloads/coding-susemi/OptiScaler-Susemi/total?style=for-the-badge&logo=github&logoColor=white&label=Total%20downloads)](https://github.com/coding-susemi/OptiScaler-Susemi/releases)
 
 </div>
 
@@ -22,7 +23,7 @@ NR extent/MV adaptation and owner-scoped application-phase repair.
 
 ## <a id="susemi-oneclick"></a>One-click installer (recommended)
 
-Download **OptiScaler-NR-v11.5.1.zip** from the [latest release](https://github.com/grim-susemi/OptiScaler-Susemi/releases/latest).
+Download **OptiScaler-NR-v11.6.zip** from the [latest release](https://github.com/coding-susemi/OptiScaler-Susemi/releases/latest).
 Extract the complete ZIP into its own folder, close the game, then run
 `Install_OptiScaler_windows.bat`. Select Korean or English and the actual x64 game
 EXE, read the diagnosis, consent, then check for `setup_verified=11`.
@@ -42,13 +43,16 @@ explicit game destination, and user-supplied NR model guidance.
 - **NR 200% restored** — neural rendering 200% model + D3D12 inspection hold
 - **Finished-picture NR repair** — validates real extents/guides and adapts MV scale; exact frame matches remain first
 - **Scoped phase learning** — observed lag1 only; reset on owner/consumer/generation and capture cancellation, with no process-global lag assumption
+- **NR single-heap DX12 resources (v11.6)** — places matching NR intermediate color/scratch buffers into a single DX12 heap (`CREATE_NOT_ZEROED` when supported) with GPU-retirement lifetime preservation
+- **XeFG safety & telemetry (v11.6)** — enforces PE `.text` section bounds and padding integrity across all-or-nothing unlock transactions and logs 5-second pacing summaries
+- **Opt-in 30fps / cutscene hold & weak stabilization (v11.6)** — `HoldDedup=false` and `WeakStabilization=false` by default; suppresses forced SR resets only on confirmed duplicate captures when enabled
 - **Runtime boundary** — no NVIDIA/NR model or historical SM75/SM86 MFG payload is redistributed; use the supplied official-source helper or your own permitted model
 - **Language-unified package** — one download serves both Korean and English
 
 ## <a id="susemi-download"></a>Download
 
-- [Latest release](https://github.com/grim-susemi/OptiScaler-Susemi/releases/latest):
-  **OptiScaler-NR-v11.5.1.zip** and **SHA256SUMS.txt**, one package for both languages.
+- [Latest release](https://github.com/coding-susemi/OptiScaler-Susemi/releases/latest):
+  **OptiScaler-NR-v11.6.zip** and **SHA256SUMS.txt**, one package for both languages.
 - [Cause, production tests and three-game matrix](docs/NR-FINISHED-HANDOFF-v11.5.md).
 - Earlier releases remain available as historical versions.
 
@@ -61,19 +65,21 @@ an already installed ASI and assume this updates it.
 
 ### Validation
 
-Production CPU extent/guide/MV, exact-first phase/claim/owner/reset and defect
-detection regressions pass. Earlier Black Flag visible NR success (`43c9b3dd`)
-and Dawnwalker lag1 success (`eab3ee53`) are separate historical builds.
-The new integrated v11.5.1 binary has not been game-tested. Same-size Crimson Desert
-coverage here is an offline regression; ghosting/depth/MV quality is not newly
-accepted. Existing working game installations were not changed for publishing.
+Release x64 build, WARP/CPU regressions (single-heap placement/retirement,
+XeFG `.text` boundary & 5-second pacing summary, `HoldDedup`/`WeakStabilization`
+contracts, HDR contracts, and package E2E) pass. Earlier Black Flag visible NR
+success (`43c9b3dd`) and Dawnwalker lag1 success (`eab3ee53`) are separate
+historical builds. The new integrated v11.6 binary has not been game-tested on
+hardware GPU; ghosting/depth/MV quality is not newly accepted, and existing
+working game installations were not changed for publishing.
 
 ### 한국어 요약
 
 최신 ZIP을 별도 폴더에 전부 풀고 `Install_OptiScaler_windows.bat`를 실행하세요.
-v11.4 기능·UI·설치기를 유지하면서 NR 크기/MV와 프레임 인계를 함께 고쳤습니다.
-NR 모델은 직접 준비해야 합니다. 통합판의 CPU 회귀는 통과했으며 새 DLL의
-실기·화질 검증은 아직입니다. 기존 블랙플래그 성공판을 자동 교체하지 않습니다.
+v11.6에서는 NR 단일 힙 배치 최적화, XeFG `.text` 경계·롤백 및 5초 페이싱 요약,
+선택형 `HoldDedup`/`WeakStabilization`(기본 OFF)을 추가했습니다.
+NR 모델은 직접 준비해야 합니다. Release x64 빌드·CPU/WARP 회귀·패키지 검사는
+통과했으며 새 DLL의 실게임·하드웨어 GPU 프레임타임/화질 검증은 아직입니다.
 
 ## <a id="susemi-notes"></a>Notes
 

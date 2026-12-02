@@ -72,15 +72,17 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
         holdStates.color, holdStates.depth, holdStates.motion, holdStates.exposure
     };
     if (NeuralRendering)
-        NeuralRendering->BeginInputHold(InCommandList, InParameters, holdInputStates);
+        NeuralRendering->BeginInputHold(InCommandList, InParameters, holdInputStates,
+            !interop && !sourceRayReconstruction && GetUpscalerType() == Upscaler::DLSS);
     struct RestoreHoldParameters
     {
         DlssNr_Dx12* shader;
         NVSDK_NGX_Parameter* params;
+        bool evaluated = false;
         ~RestoreHoldParameters()
         {
             if (shader)
-                shader->EndInputHold(params);
+                shader->EndInputHold(params, evaluated);
         }
     } restoreHold { NeuralRendering.get(), InParameters };
 
@@ -316,6 +318,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
 
     if (!DispatchShaderPipeline(pipeline))
         return true;
+    restoreHold.evaluated = true;
 
     // imgui
     if (!Config::Instance()->OverlayMenu.value_or_default() && _frameCount > 30)

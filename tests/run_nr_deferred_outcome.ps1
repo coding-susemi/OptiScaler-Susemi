@@ -1,5 +1,5 @@
 param([Parameter(Mandatory=$true)][string]$EvidenceRoot,
-      [ValidateSet('PreFix','Repaired')][string]$Mode,
+      [ValidateSet('PreFix','Repaired','Hold')][string]$Mode,
       [string]$PreFixRoot)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -65,7 +65,7 @@ try {
     $production += "`n" + (Body 'OptiScaler/dlssnr/DlssNr_Status.cpp')
     $support = "namespace DlssNr {`n" +
         (Extract 'OptiScaler/dlssnr/DlssNr_Pipeline_Dx12.h' 'inline bool FormatCanHoldLinearHdr') + "`n}"
-    $tags = if ($Mode -eq 'PreFix') { @('pre-fix') } else { @('green','old-publication-seed') }
+    $tags = if ($Mode -eq 'PreFix') { @('pre-fix') } elseif ($Mode -eq 'Hold') { @('green') } else { @('green','old-publication-seed') }
     foreach ($tag in $tags) {
         $dir = Join-Path $out $tag
         New-Item -ItemType Directory -Path $dir | Out-Null
@@ -86,7 +86,7 @@ try {
         Set-Content -LiteralPath "$dir/finished_streamline.inc" -Value (Body 'OptiScaler/dlssnr/DlssNr_StreamlinePicture.cpp') -Encoding UTF8
         $exe = "$dir/deferred.exe"
         $args = @('/nologo','/std:c++20','/EHsc','/W4','/DNOMINMAX',"/I$dir", "/I$PSScriptRoot",
-            "/I$repo/OptiScaler",'/IC:/omo-research/optiscaler-hybrid-port-v0.7.1/external/nvngx_dlss_sdk',
+            "/I$repo/OptiScaler","/I$repo/external/nvngx_dlss_sdk",
             "/Fo$dir/deferred.obj", "/Fd$dir/deferred.pdb", "/Fe$exe", '/sourceDependencies',
             "$dir/compiler-inputs.json", "$PSScriptRoot/nr_deferred_outcome_smoke.cpp",
             '/link','d3d12.lib','dxgi.lib','dxguid.lib','d3dcompiler.lib','/VERBOSE:LIB')
@@ -95,7 +95,8 @@ try {
         $compileExit = $LASTEXITCODE
         Write-Host "R1_COMPILE_EXIT=$compileExit tag=$tag"
         if ($compileExit) { throw "R1 compile failed: $tag" }
-        $cases = if ($tag -eq 'green') { @('private-failure','composition-failure','success','future-carrier','after-refusal') }
+        $cases = if ($Mode -eq 'Hold') { @('hold-replay','success','private-failure','composition-failure','future-carrier','after-refusal') }
+                 elseif ($tag -eq 'green') { @('private-failure','composition-failure','success','future-carrier','after-refusal') }
                  else { @('private-failure','composition-failure') }
         foreach ($case in $cases) {
             Write-Host "R1_RUN_COMMAND=$exe $case"

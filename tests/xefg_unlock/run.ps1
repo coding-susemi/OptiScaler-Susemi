@@ -40,13 +40,15 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $proxy = Join-Path $repo 'OptiScaler/proxies/XeFG_Proxy.h'
 $unlock = Join-Path $repo 'OptiScaler/proxies/XeFGUnlock.h'
 $pacing = Join-Path $repo 'OptiScaler/proxies/XeFGPacing.h'
+$peGuard = Join-Path $repo 'OptiScaler/proxies/PeGuard.h'
+$stats = Join-Path $repo 'OptiScaler/proxies/XeFGPacingStats.h'
 $dx12 = Join-Path $repo 'OptiScaler/framegen/xefg/XeFG_Dx12.cpp'
 $configH = Join-Path $repo 'OptiScaler/Config.h'
 $ini = Join-Path $repo 'OptiScaler.ini'
 $menu = Join-Path $repo 'OptiScaler/menu/menu_common.cpp'
 $test = Join-Path $PSScriptRoot 'UnlockPacingTests.cpp'
 $stubs = Join-Path $PSScriptRoot 'stubs'
-foreach ($required in @($proxy, $unlock, $pacing, $dx12, $configH, $ini, $menu, $test, $stubs))
+foreach ($required in @($proxy, $unlock, $pacing, $peGuard, $stats, $dx12, $configH, $ini, $menu, $test, $stubs))
 {
     if (-not (Test-Path -LiteralPath $required))
     {
